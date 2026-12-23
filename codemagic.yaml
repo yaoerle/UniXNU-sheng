@@ -389,7 +389,7 @@ workflows:
           cd "$HOME/unixnu-pkg"
           export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef zstd openssl@3 glslang
-          brew install ipsw
+          brew install ipsw rust
           LLVM_PREFIX=$(brew --prefix llvm); LLD_PREFIX=$(brew --prefix lld); BISON_PREFIX=$(brew --prefix bison)
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"; mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"; done
@@ -406,7 +406,7 @@ workflows:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
           export PATH="$HOME/.cargo/bin:$PATH"
-          which cargo rustc; cargo --version; rustc --version
+          cargo --version; rustc --version
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
           echo tools-ok
       - name: 3. Package build
@@ -415,7 +415,7 @@ workflows:
           date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
           cd "$HOME/unixnu-pkg/device"
           export PATH="$HOME/.cargo/bin:$PATH"
-          which cargo rustc; cargo --version
+          cargo --version
           export UNIXNU_UNIQUE_CHIP_ID=00000001
           export UNIXNU_LAB_PASSWORD=password
           export UNIXNU_DATA_GIB=320
