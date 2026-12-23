@@ -355,3 +355,81 @@ workflows:
       - release-artifacts/chunk-*
       - release-artifacts/manifest.txt
       - release-artifacts/userdata-root.json
+  build-package:
+    name: Build UniXNU package boot images (sheng macOS 16k 12gb)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "26.6"
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+    scripts:
+      - name: 1. Clone locked repos
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h; sw_vers; uname -m; xcodebuild -version
+          WORK="$HOME/unixnu-pkg"; mkdir -p "$WORK"; cd "$WORK"
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU-sheng.git device
+          git -C device checkout 57c106525f340cb869d4f6f98501bc7a1fcbc054
+          git -C device submodule update --init --recursive
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
+          git -C UniXNU submodule update --init --recursive
+          git clone --recurse-submodules https://github.com/UniXNU/NativeMetal.git NativeMetal
+          git clone https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng checkout f8cd5789f33614fabee0901fbb512b050efbaa58
+          for r in device UniXNU NativeMetal uefi-sheng; do echo "$r HEAD: $(git -C $r rev-parse HEAD)"; done
+          NM=$(git -C NativeMetal rev-parse HEAD)
+          if [ "$NM" != "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911" ]; then echo "NativeMetal HEAD changed: $NM" >&2; exit 1; fi
+      - name: 2. Tools
+        script: |
+          set -euo pipefail
+          cd "$HOME/unixnu-pkg"
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm); LLD_PREFIX=$(brew --prefix lld); BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"; mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"; done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$CM_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$CM_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$CM_ENV"
+          echo "PATH=$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH" >> "$CM_ENV"
+          RUST_CHANNEL="stable"
+          if [ -f NativeMetal/rust-toolchain.toml ]; then
+            RUST_CHANNEL=$(python3 -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
+          fi
+          echo "Rust channel: $RUST_CHANNEL"
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
+          echo tools-ok
+      - name: 3. Package build
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
+          cd "$HOME/unixnu-pkg/device"
+          export UNIXNU_UNIQUE_CHIP_ID=00000001
+          export UNIXNU_LAB_PASSWORD=password
+          export UNIXNU_DATA_GIB=320
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
+      - name: 4. Collect artifacts
+        script: |
+          set -euo pipefail
+          WD="$HOME/unixnu-pkg/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          ls -la "$WD/boot" "$WD/payload" "$WD/kernel" "$WD/runtime" || true
+          mkdir -p "$CM_BUILD_DIR/release-artifacts"
+          cp "$WD"/boot/boot*.img "$CM_BUILD_DIR/release-artifacts/"
+          cp "$WD/payload/payload.img" "$CM_BUILD_DIR/release-artifacts/"
+          cp "$WD/kernel/kernel.macho" "$CM_BUILD_DIR/release-artifacts/"
+          cp "$WD/package.manifest.json" "$CM_BUILD_DIR/release-artifacts/"
+          cp "$WD/runtime/data.dbr" "$CM_BUILD_DIR/release-artifacts/"
+          cp "$WD/runtime/inputs.json" "$CM_BUILD_DIR/release-artifacts/"
+          cd "$CM_BUILD_DIR/release-artifacts"
+          ls -la; shasum -a 256 * | tee manifest.txt
+          for f in boot*.img; do echo "$f bytes: $(stat -f%z "$f") (boot partition 201326592)"; done
+    artifacts:
+      - release-artifacts/**
