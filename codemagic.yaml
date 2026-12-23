@@ -1,0 +1,13 @@
+workflows:
+  mac-env-probe:
+    name: macOS M2 environment probe
+    instance_type: mac_mini_m2
+    max_build_duration: 5
+    scripts:
+      - name: Environment and HEAD only
+        script: |
+          sw_vers
+          uname -m
+          df -h
+          (which aea && aea help | head) || true
+          curl -sSI --max-time 30 'https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw'
