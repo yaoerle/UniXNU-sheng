@@ -405,6 +405,8 @@ workflows:
           echo "Rust channel: $RUST_CHANNEL"
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          which cargo rustc; cargo --version; rustc --version
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
           echo tools-ok
       - name: 3. Package build
@@ -412,6 +414,8 @@ workflows:
           set -euo pipefail
           date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
           cd "$HOME/unixnu-pkg/device"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          which cargo rustc; cargo --version
           export UNIXNU_UNIQUE_CHIP_ID=00000001
           export UNIXNU_LAB_PASSWORD=password
           export UNIXNU_DATA_GIB=320
