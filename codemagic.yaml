@@ -1,13 +1,357 @@
 workflows:
-  mac-env-probe:
-    name: macOS M2 environment probe
+  build-userdata-root:
+    name: Build UniXNU userdata-root.img (macOS 27.3 / sheng)
     instance_type: mac_mini_m2
-    max_build_duration: 5
+    max_build_duration: 120
+    environment:
+      xcode: "27.3"
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+        EXPECTED_UNIXNU_HEAD: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+        EXPECTED_DEVICE_HEAD: "57c106525f340cb869d4f6f98501bc7a1fcbc054"
+        EXPECTED_IPSW_SIZE: "27206093542"
+        EXPECTED_IPSW_SHA256: "1f372fa17c2a6c7e10fd135213b928028e9fbe73d54b949deb6c04bea57c93fa"
     scripts:
-      - name: Environment and HEAD only
+      - name: 1. Environment, disk baseline and host tools
         script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step1_env $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          WORK_DIR="$HOME/unixnu-work"
+          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/meta"
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+
+          echo "=== macOS / Arch / Xcode ==="
           sw_vers
           uname -m
+          xcodebuild -version || true
+          echo "whoami=$(whoami) id=$(id)"
+
+          # Ensure Python >= 3.11 is first on PATH for #!/usr/bin/env python3
+          PY_BIN=""
+          if command -v python3 >/dev/null && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+            PY_BIN="$(command -v python3)"
+          else
+            for cand in /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
+              if [ -x "$cand" ]; then
+                PY_BIN="$cand"
+                break
+              fi
+            done
+            if [ -z "$PY_BIN" ]; then
+              brew install python@3.13
+              PY_BIN="$(brew --prefix python@3.13)/bin/python3.13"
+            fi
+          fi
+          ln -sf "$PY_BIN" "$WORK_DIR/bin/python3"
+          export PATH="$WORK_DIR/bin:$PATH"
+
+          if ! command -v ipsw >/dev/null; then
+            brew install blacktop/tap/ipsw
+          fi
+
+          echo "PATH=$PATH" >> "$CM_ENV"
+          echo "WORK_DIR=$WORK_DIR" >> "$CM_ENV"
+          echo "STAGE_DIR=$CM_BUILD_DIR/release-artifacts" >> "$CM_ENV"
+
+          echo "=== Tool versions ==="
+          which python3 && python3 --version
+          python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
+          which aea
+          which hdiutil
+          which ipsw && ipsw version
+
+          T1=$(date +%s)
+          echo "[STEP_END] step1_env elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
           df -h
-          (which aea && aea help | head) || true
-          curl -sSI --max-time 30 'https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw'
+
+      - name: 2. Clone and verify locked repositories
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step2_clone $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          rm -rf "$WORK_DIR/UniXNU" "$WORK_DIR/UniXNU-sheng"
+          git clone https://github.com/UniXNU/UniXNU.git "$WORK_DIR/UniXNU"
+          git -C "$WORK_DIR/UniXNU" checkout "$EXPECTED_UNIXNU_HEAD"
+
+          git clone https://github.com/UniXNU/UniXNU-sheng.git "$WORK_DIR/UniXNU-sheng"
+          git -C "$WORK_DIR/UniXNU-sheng" checkout v1.0.0
+
+          ACTUAL_UNIXNU_HEAD=$(git -C "$WORK_DIR/UniXNU" rev-parse HEAD)
+          ACTUAL_DEVICE_HEAD=$(git -C "$WORK_DIR/UniXNU-sheng" rev-parse HEAD)
+          echo "UniXNU HEAD:       $ACTUAL_UNIXNU_HEAD"
+          echo "UniXNU-sheng HEAD: $ACTUAL_DEVICE_HEAD"
+
+          [ "$ACTUAL_UNIXNU_HEAD" = "$EXPECTED_UNIXNU_HEAD" ] || { echo "ERROR: UniXNU HEAD mismatch!" >&2; exit 1; }
+          [ "$ACTUAL_DEVICE_HEAD" = "$EXPECTED_DEVICE_HEAD" ] || { echo "ERROR: UniXNU-sheng HEAD mismatch!" >&2; exit 1; }
+
+          T1=$(date +%s)
+          echo "[STEP_END] step2_clone elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+      - name: 3. Download official IPSW and verify size and SHA256
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step3_ipsw $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          PROFILE_TOML="$WORK_DIR/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml"
+          IPSW_URL=$(python3 -c 'import sys, tomllib; print(tomllib.loads(open(sys.argv[1], "rb").read().decode())["ipsw"]["url"])' "$PROFILE_TOML")
+          IPSW_PATH="$WORK_DIR/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          echo "IPSW_URL=$IPSW_URL"
+          echo "IPSW_PATH=$IPSW_PATH" >> "$CM_ENV"
+
+          DL_START=$(date +%s)
+          CURL_OUT=$(curl -fSLsS --retry 5 --retry-delay 5 --connect-timeout 30 \
+            -o "$IPSW_PATH" \
+            -w "http_code=%{http_code} size_download=%{size_download} time_total=%{time_total} speed_download=%{speed_download}" \
+            "$IPSW_URL")
+          DL_END=$(date +%s)
+          echo "curl_result: $CURL_OUT"
+          python3 - "$IPSW_PATH" "$((DL_END - DL_START))" <<'PY'
+          import os, sys
+          size = os.path.getsize(sys.argv[1])
+          secs = max(int(sys.argv[2]), 1)
+          print(f"ipsw_download_wall_s={secs} size_bytes={size} avg_mib_s={size / (1024*1024) / secs:.2f}")
+          PY
+
+          ACTUAL_SIZE=$(stat -f %z "$IPSW_PATH")
+          echo "IPSW size: $ACTUAL_SIZE (expected $EXPECTED_IPSW_SIZE)"
+          if [ "$ACTUAL_SIZE" != "$EXPECTED_IPSW_SIZE" ]; then
+            echo "ERROR: IPSW size mismatch! Stopping." >&2
+            exit 1
+          fi
+
+          HASH_START=$(date +%s)
+          ACTUAL_SHA=$(shasum -a 256 "$IPSW_PATH" | awk '{print $1}')
+          HASH_END=$(date +%s)
+          echo "IPSW SHA256: $ACTUAL_SHA (expected $EXPECTED_IPSW_SHA256, hash_time=$((HASH_END - HASH_START))s)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_IPSW_SHA256" ]; then
+            echo "ERROR: IPSW SHA256 mismatch! Stopping." >&2
+            exit 1
+          fi
+
+          T1=$(date +%s)
+          echo "[STEP_END] step3_ipsw elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+      - name: 4. Run unixnu build userdata --dry-run
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step4_dryrun $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          cd "$WORK_DIR/UniXNU"
+          ./unixnu build userdata -D../UniXNU-sheng --os macos-27 --ipsw "$IPSW_PATH" --dry-run
+
+          T1=$(date +%s)
+          echo "[STEP_END] step4_dryrun elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+      - name: 5. Build userdata-root.img (formal run)
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step5_build $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          SUDO_OK=0
+          if sudo -n true 2>/dev/null; then
+            SUDO_OK=1
+            echo "Passwordless sudo: AVAILABLE"
+          else
+            echo "Passwordless sudo: NOT AVAILABLE"
+          fi
+
+          NEED_SUDO=0
+          PROBE_DMG="$WORK_DIR/hdiutil-probe.dmg"
+          rm -f "$PROBE_DMG"
+          hdiutil create -size 16m -fs APFS -volname probe -ov "$PROBE_DMG" >/dev/null
+          DEV=$(hdiutil attach -nomount -readonly -noverify -noautofsck "$PROBE_DMG" | awk '/^\/dev\/disk[0-9]+/{print $1; exit}')
+          if [ -z "$DEV" ]; then
+            echo "ERROR: hdiutil attach probe returned no disk device" >&2
+            exit 1
+          fi
+          RDEV="${DEV/\/dev\/disk/\/dev\/rdisk}"
+          ls -l "$DEV" "$RDEV" || true
+          if python3 -c "import sys; open(sys.argv[1], 'rb', buffering=0).read(512)" "$RDEV" 2>/dev/null; then
+            echo "Direct rdisk read without sudo: OK ($RDEV)"
+          else
+            echo "Direct rdisk read without sudo: DENIED ($RDEV)"
+            NEED_SUDO=1
+          fi
+          hdiutil detach "$DEV" >/dev/null || true
+          rm -f "$PROBE_DMG"
+
+          cd "$WORK_DIR/UniXNU"
+          if [ "$NEED_SUDO" -eq 1 ]; then
+            if [ "$SUDO_OK" -ne 1 ]; then
+              echo "ERROR: Reading /dev/rdiskN requires sudo, but CI user does NOT have passwordless sudo. Stopping." >&2
+              exit 1
+            fi
+            echo "Running build userdata with passwordless sudo..."
+            sudo -E env "PATH=$PATH" ./unixnu build userdata -D../UniXNU-sheng --os macos-27 --ipsw "$IPSW_PATH"
+            sudo chown -R "$(id -un):$(id -gn)" "$WORK_DIR/UniXNU/out"
+          else
+            ./unixnu build userdata -D../UniXNU-sheng --os macos-27 --ipsw "$IPSW_PATH"
+          fi
+
+          echo "=== Disk usage at peak (right after build userdata) ==="
+          df -h
+          du -sh "$IPSW_PATH" "$WORK_DIR/UniXNU/out/ipsw" "$WORK_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/userdata" || true
+
+          T1=$(date +%s)
+          echo "[STEP_END] step5_build elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+      - name: 6. Verify userdata-root.img and userdata-root.json
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step6_verify $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          USERDATA_DIR="$WORK_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/userdata"
+          IMG="$USERDATA_DIR/userdata-root.img"
+          JSON="$USERDATA_DIR/userdata-root.json"
+          PROFILE_TOML="$WORK_DIR/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml"
+
+          [ -f "$IMG" ] || { echo "ERROR: missing $IMG" >&2; exit 1; }
+          [ -f "$JSON" ] || { echo "ERROR: missing $JSON" >&2; exit 1; }
+
+          echo "=== userdata-root.json ==="
+          cat "$JSON"
+
+          IMG_SIZE=$(stat -f %z "$IMG")
+          IMG_SHA=$(shasum -a 256 "$IMG" | awk '{print $1}')
+          echo "Independent image size:   $IMG_SIZE bytes"
+          echo "Independent image SHA256: $IMG_SHA"
+
+          python3 - "$IMG_SIZE" "$IMG_SHA" "$JSON" "$PROFILE_TOML" <<'PY'
+          import json, sys, tomllib
+          img_size = int(sys.argv[1])
+          img_sha = sys.argv[2]
+          data = json.load(open(sys.argv[3]))
+          profile = tomllib.loads(open(sys.argv[4], "rb").read().decode())
+
+          assert data["image_bytes"] == img_size, f"size mismatch: json={data['image_bytes']} actual={img_size}"
+          assert data["image_sha256"] == img_sha, f"sha mismatch: json={data['image_sha256']} actual={img_sha}"
+          print(f"Verified whole image: {img_size} bytes ({img_size / (1024**3):.4f} GiB), sha256={img_sha}")
+
+          root_pins = profile.get("root", {})
+          for w in data.get("windows", []):
+              pin_key = w["name"].lower() + "_image_sha256"
+              expected = root_pins.get(pin_key)
+              print(f"Window {w['name']}: offset={w['offset']:#x} size={w['size']} sha256={w['sha256']} expected={expected}")
+              if expected:
+                  assert w["sha256"] == expected, f"Window {w['name']} sha256 mismatch!"
+          print("All window pins verified OK.")
+          PY
+
+          echo "IMG_SIZE=$IMG_SIZE" >> "$CM_ENV"
+          echo "IMG_SHA=$IMG_SHA" >> "$CM_ENV"
+
+          # Free IPSW & decrypted cache after recording peak disk so split has ample headroom and IPSW cannot leak
+          rm -f "$IPSW_PATH"
+          rm -rf "$WORK_DIR/UniXNU/out/ipsw"
+
+          T1=$(date +%s)
+          echo "[STEP_END] step6_verify elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+      - name: 7. Split image into 1900m chunks and generate manifest.txt
+        script: |
+          set -euo pipefail
+          T0=$(date +%s)
+          echo "[STEP_START] step7_split $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+          USERDATA_DIR="$WORK_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/userdata"
+          IMG="$USERDATA_DIR/userdata-root.img"
+          JSON="$USERDATA_DIR/userdata-root.json"
+
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          split -b 1900m -a 2 "$IMG" "$STAGE_DIR/raw-"
+
+          i=0
+          for f in $(LC_ALL=C ls -1 "$STAGE_DIR"/raw-*); do
+            mv "$f" "$STAGE_DIR/$(printf 'chunk-%02d' "$i")"
+            i=$((i + 1))
+          done
+          CHUNK_COUNT="$i"
+          echo "Created $CHUNK_COUNT chunks."
+
+          # Verify split reassembly SHA256 matches whole image
+          REASSEMBLED_SHA=$(LC_ALL=C cat "$STAGE_DIR"/chunk-* | shasum -a 256 | awk '{print $1}')
+          echo "Reassembled chunks SHA256: $REASSEMBLED_SHA"
+          if [ "$REASSEMBLED_SHA" != "$IMG_SHA" ]; then
+            echo "ERROR: Reassembled SHA256 mismatch!" >&2
+            exit 1
+          fi
+
+          cp "$JSON" "$STAGE_DIR/userdata-root.json"
+
+          UNIXNU_HEAD=$(git -C "$WORK_DIR/UniXNU" rev-parse HEAD)
+          DEVICE_HEAD=$(git -C "$WORK_DIR/UniXNU-sheng" rev-parse HEAD)
+          MACOS_VER=$(sw_vers -productVersion)
+          MACOS_BUILD=$(sw_vers -buildVersion)
+          ARCH=$(uname -m)
+          XCODE_VER=$(xcodebuild -version 2>/dev/null | tr '\n' ' ' || echo "unknown")
+
+          MANIFEST="$STAGE_DIR/manifest.txt"
+          {
+            echo "generated_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "macos_version=${MACOS_VER} (${MACOS_BUILD}) ${ARCH}"
+            echo "xcode_version=${XCODE_VER}"
+            echo "unixnu_head=${UNIXNU_HEAD}"
+            echo "unixnu_sheng_head=${DEVICE_HEAD} (tag v1.0.0)"
+            echo "ipsw_name=UniversalMac_27.3_26C5035r_Restore.ipsw"
+            echo "ipsw_size_bytes=${EXPECTED_IPSW_SIZE}"
+            echo "ipsw_sha256=${EXPECTED_IPSW_SHA256}"
+            echo "image_name=userdata-root.img"
+            echo "image_size_bytes=${IMG_SIZE}"
+            echo "image_sha256=${IMG_SHA}"
+            echo "split_size=1900m"
+            echo "chunk_count=${CHUNK_COUNT}"
+            echo ""
+            echo "# chunks: filename size_bytes sha256"
+            for c in $(LC_ALL=C ls -1 "$STAGE_DIR"/chunk-*); do
+              cname=$(basename "$c")
+              csize=$(stat -f %z "$c")
+              csha=$(shasum -a 256 "$c" | awk '{print $1}')
+              printf "%s  %s  %s\n" "$cname" "$csize" "$csha"
+            done
+          } > "$MANIFEST"
+
+          echo "=== manifest.txt ==="
+          cat "$MANIFEST"
+
+          echo "=== Staged artifact directory check ==="
+          ls -lh "$STAGE_DIR"
+          # Ensure no .img or .ipsw exists in STAGE_DIR
+          if ls "$STAGE_DIR"/*.img "$STAGE_DIR"/*.ipsw >/dev/null 2>&1; then
+            echo "ERROR: Forbidden .img or .ipsw found in STAGE_DIR!" >&2
+            exit 1
+          fi
+
+          # Remove whole image outside STAGE_DIR to be extra tidy
+          rm -f "$IMG"
+
+          T1=$(date +%s)
+          echo "[STEP_END] step7_split elapsed=$((T1 - T0))s $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          df -h
+
+    artifacts:
+      - release-artifacts/chunk-*
+      - release-artifacts/manifest.txt
+      - release-artifacts/userdata-root.json
