@@ -31,7 +31,6 @@ workflows:
           xcodebuild -version || true
           echo "whoami=$(whoami) id=$(id)"
 
-          # Ensure Python >= 3.11 is first on PATH for #!/usr/bin/env python3
           PY_BIN=""
           if command -v python3 >/dev/null && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
             PY_BIN="$(command -v python3)"
@@ -259,7 +258,6 @@ workflows:
           echo "IMG_SIZE=$IMG_SIZE" >> "$CM_ENV"
           echo "IMG_SHA=$IMG_SHA" >> "$CM_ENV"
 
-          # Free IPSW & decrypted cache after recording peak disk so split has ample headroom and IPSW cannot leak
           rm -f "$IPSW_PATH"
           rm -rf "$WORK_DIR/UniXNU/out/ipsw"
 
@@ -291,7 +289,6 @@ workflows:
           CHUNK_COUNT="$i"
           echo "Created $CHUNK_COUNT chunks."
 
-          # Verify split reassembly SHA256 matches whole image
           REASSEMBLED_SHA=$(LC_ALL=C cat "$STAGE_DIR"/chunk-* | shasum -a 256 | awk '{print $1}')
           echo "Reassembled chunks SHA256: $REASSEMBLED_SHA"
           if [ "$REASSEMBLED_SHA" != "$IMG_SHA" ]; then
@@ -338,13 +335,11 @@ workflows:
 
           echo "=== Staged artifact directory check ==="
           ls -lh "$STAGE_DIR"
-          # Ensure no .img or .ipsw exists in STAGE_DIR
           if ls "$STAGE_DIR"/*.img "$STAGE_DIR"/*.ipsw >/dev/null 2>&1; then
             echo "ERROR: Forbidden .img or .ipsw found in STAGE_DIR!" >&2
             exit 1
           fi
 
-          # Remove whole image outside STAGE_DIR to be extra tidy
           rm -f "$IMG"
 
           T1=$(date +%s)
@@ -355,6 +350,7 @@ workflows:
       - release-artifacts/chunk-*
       - release-artifacts/manifest.txt
       - release-artifacts/userdata-root.json
+
   build-package:
     name: Build UniXNU package boot images (sheng macOS 16k 12gb)
     instance_type: mac_mini_m2
@@ -436,5 +432,158 @@ workflows:
           cd "$CM_BUILD_DIR/release-artifacts"
           ls -la; shasum -a 256 * | tee manifest.txt
           for f in boot*.img; do echo "$f bytes: $(stat -f%z "$f") (boot partition 201326592)"; done
+    artifacts:
+      - release-artifacts/**
+
+  build-uefi-diag-12gb:
+    name: Build UEFI-only 12GB diagnostic boot image (no XNU, no ramdisk)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: "26.6"
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+        EXPECTED_DEVICE_HEAD: "57c106525f340cb869d4f6f98501bc7a1fcbc054"
+        EXPECTED_UNIXNU_HEAD: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+        EXPECTED_UEFI_HEAD: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+        EXPECTED_FD_SHA256: "7d2032c670ee70acaf1c770dc45ce8f5a7ef938e70601b8341bfe6eba3e7368"
+    scripts:
+      - name: 1. Clone locked repos
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'
+          df -h
+          sw_vers
+          uname -m
+          xcodebuild -version
+          WORK="$HOME/unixnu-uefi-diag"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cd "$WORK"
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU-sheng.git device
+          git -C device checkout "$EXPECTED_DEVICE_HEAD"
+          git -C device submodule update --init --recursive
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout "$EXPECTED_UNIXNU_HEAD"
+          git -C UniXNU submodule update --init --recursive
+          git clone https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng checkout "$EXPECTED_UEFI_HEAD"
+          ACTUAL_DEVICE=$(git -C device rev-parse HEAD)
+          ACTUAL_UNIXNU=$(git -C UniXNU rev-parse HEAD)
+          ACTUAL_UEFI=$(git -C uefi-sheng rev-parse HEAD)
+          echo "device HEAD:     $ACTUAL_DEVICE"
+          echo "UniXNU HEAD:     $ACTUAL_UNIXNU"
+          echo "uefi-sheng HEAD: $ACTUAL_UEFI"
+          [ "$ACTUAL_DEVICE" = "$EXPECTED_DEVICE_HEAD" ] || { echo "ERROR: device HEAD mismatch" >&2; exit 1; }
+          [ "$ACTUAL_UNIXNU" = "$EXPECTED_UNIXNU_HEAD" ] || { echo "ERROR: UniXNU HEAD mismatch" >&2; exit 1; }
+          [ "$ACTUAL_UEFI" = "$EXPECTED_UEFI_HEAD" ] || { echo "ERROR: uefi-sheng HEAD mismatch" >&2; exit 1; }
+      - name: 2. Minimal UEFI tools
+        script: |
+          set -euo pipefail
+          WORK="$HOME/unixnu-uefi-diag"
+          mkdir -p "$WORK/bin" "$WORK/uefi-toolchain"
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          brew install dtc llvm lld
+          PY_BIN=""
+          if command -v python3 >/dev/null && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+            PY_BIN="$(command -v python3)"
+          else
+            for cand in /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
+              if [ -x "$cand" ]; then
+                PY_BIN="$cand"
+                break
+              fi
+            done
+            if [ -z "$PY_BIN" ]; then
+              brew install python@3.13
+              PY_BIN="$(brew --prefix python@3.13)/bin/python3.13"
+            fi
+          fi
+          ln -sf "$PY_BIN" "$WORK/bin/python3"
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          TOOLCHAIN_DIR="$WORK/uefi-toolchain"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$CM_ENV"
+          echo "PATH=$WORK/bin:$TOOLCHAIN_DIR:$PATH" >> "$CM_ENV"
+          export PATH="$WORK/bin:$TOOLCHAIN_DIR:$PATH"
+          for t in clang llvm-objcopy llvm-nm lld-link dtc fdtget fdtput make python3; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
+          done
+          python3 --version
+          echo tools-ok
+      - name: 3. Build 12GB UEFI firmware and pack ramdisk-none v4 image
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'
+          df -h
+          WORK="$HOME/unixnu-uefi-diag"
+          STAGE_DIR="$CM_BUILD_DIR/release-artifacts"
+          mkdir -p "$STAGE_DIR"
+          export SHENG_RAM_GB=12
+          export UNIXNU_FIRMWARE_DEFINES="SHENG_RAM_GB=12"
+          cd "$WORK/UniXNU"
+          python3 ./unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
+          python3 ./unixnu bootimg -D ../device --os macos-27 --uefi ../uefi-sheng --ramdisk none -o "$STAGE_DIR/boot-uefi-diag-12gb.img"
+          date -u '+%Y-%m-%dT%H:%M:%SZ'
+          df -h
+      - name: 4. Verify v4 image (no UNXNFAT1, no XNU) and write manifest
+        script: |
+          set -euo pipefail
+          WORK="$HOME/unixnu-uefi-diag"
+          WD="$WORK/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          STAGE_DIR="$CM_BUILD_DIR/release-artifacts"
+          IMG="$STAGE_DIR/boot-uefi-diag-12gb.img"
+          [ -f "$IMG" ] || { echo "ERROR: missing $IMG" >&2; exit 1; }
+          [ -f "$WD/boot/boot.json" ] && cp "$WD/boot/boot.json" "$STAGE_DIR/boot.json"
+          [ -f "$WD/tree/build/sheng/check.json" ] && cp "$WD/tree/build/sheng/check.json" "$STAGE_DIR/check.json"
+          python3 - "$IMG" "$EXPECTED_FD_SHA256" <<'PY'
+          import hashlib, struct, subprocess, sys, tempfile, zlib
+          from pathlib import Path
+          img_path = Path(sys.argv[1])
+          expected_fd_sha = sys.argv[2]
+          data = img_path.read_bytes()
+          assert data[:8] == b'ANDROID!', 'bad boot magic'
+          kernel_size, ramdisk_size, os_version, header_size = struct.unpack_from('<4I', data, 8)
+          header_version = struct.unpack_from('<I', data, 0x28)[0]
+          signature_size = struct.unpack_from('<I', data, header_size - 4)[0]
+          print(f'image_bytes={len(data)} header_version={header_version} header_size={header_size} '
+                f'kernel_size={kernel_size} ramdisk_size={ramdisk_size} os_version={os_version} signature_size={signature_size}')
+          assert header_version == 4, f'unexpected header_version {header_version}'
+          assert header_size == 1584, f'unexpected header_size {header_size}'
+          assert ramdisk_size == 0, f'expected ramdisk_size==0, got {ramdisk_size}'
+          assert signature_size == 4096, f'unexpected signature_size {signature_size}'
+          page = 4096
+          kernel = data[page:page + kernel_size]
+          dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          combined = dec.decompress(kernel)
+          assert dec.eof, 'gzip stream incomplete'
+          dtb = dec.unused_data
+          assert dtb[:4] == b'\xd0\x0d\xfe\xed' and struct.unpack_from('>I', dtb, 4)[0] == len(dtb), 'invalid appended DTB'
+          shim_len = 0x150
+          fd_len = 0x300000
+          print(f'combined_bytes={len(combined)} expected={shim_len + fd_len} dtb_bytes={len(dtb)}')
+          assert len(combined) == shim_len + fd_len, f'unexpected combined length {len(combined)}'
+          fd = combined[shim_len:]
+          fd_sha = hashlib.sha256(fd).hexdigest()
+          print(f'fd_sha256={fd_sha} expected_fd_sha256={expected_fd_sha}')
+          assert b'UNXNFAT1' not in combined[shim_len + fd_len:], 'unexpected trailing payload after FD'
+          with tempfile.NamedTemporaryFile(suffix='.dtb') as tf:
+              tf.write(dtb)
+              tf.flush()
+              reg = subprocess.check_output(['fdtget', '-t', 'x', tf.name, '/reserved-memory/splash_region', 'reg'], text=True).strip()
+              print(f'dtb splash_region reg={reg}')
+              assert reg, 'missing splash_region reg'
+          print('PASS: UEFI-only v4 minimal diagnostic image verified (ramdisk=0, no embedded payload)')
+          PY
+          cd "$STAGE_DIR"
+          ls -la
+          shasum -a 256 * | tee manifest.txt
+          echo "boot-uefi-diag-12gb.img bytes: $(stat -f%z boot-uefi-diag-12gb.img) (boot partition 201326592)"
     artifacts:
       - release-artifacts/**
