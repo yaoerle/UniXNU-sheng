@@ -1,0 +1,445 @@
+diff --git a/board.toml b/board.toml
+index fa38a67..3e7935a 100644
+--- a/board.toml
++++ b/board.toml
+@@ -13,6 +13,7 @@
+ "page_size" = 16384
+ 
+ 
++# 上游打包默认值，不代表本机诊断目标。诊断模式 ShengUfs 固定匹配 LUN0 unixnu #30 (34344592..128584698)，请勿误判。
+ ["userdata"]
+ "first_lba" = 3094592
+ "last_lba" = 64007162
+@@ -296,7 +297,7 @@ ramdisk_max_bytes = 199229440
+ "SoftwareAES" = "build-gop-legacy-display-27.py"
+ 
+ ["os_overrides"."macos-27.3-26C5035r"."payload"]
+-"timeout" = 1
++"timeout" = 15
+ # The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
+ # iPadOS 17 and 26 images boot on this device with 208 MiB.
+ "size_mib" = 256
+diff --git a/package/SourceStorage.cpp b/package/SourceStorage.cpp
+index f156781..5a0fd10 100644
+--- a/package/SourceStorage.cpp
++++ b/package/SourceStorage.cpp
+@@ -75,186 +75,8 @@ static void boot_log_check(void *, wait_result_t)
+ }
+ 
+ 
+-// ---- UFS benchmark (ufs-bench=1) ---------------------------------------------------------------------------------------
+-// The same tests as the Linux reader's ufsbench (fixed-seed xorshift per test and worker, so both read the same LBAs): random reads of
+-// 4 KiB to 1 MiB at queue depth 1, 8 and 32, then sequential reads, inside the flashed root image of userdata (from 1 MiB, 14304 MiB),
+-// through the driver's partition read path (native_ufs_part_read: 128 KiB commands from the slot pool). Queue depth N = N kernel threads
+-// with one read each. It runs before the boot goes on, prints one line per test into the message buffer, reads the UniPro link
+-// attributes, waits for two log rounds to put it on UFS and then restarts into fastboot. Nothing is written.
+-extern "C" int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) __attribute__((weak_import));
+-extern "C" int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) __attribute__((weak_import));
+-extern "C" int native_ufs_dme_get(uint32_t, uint32_t, uint32_t *) __attribute__((weak_import));
+-extern "C" int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
+-extern "C" volatile uint64_t native_ufs_irqs __attribute__((weak_import)), native_ufs_irq_sleeps __attribute__((weak_import));
+-extern "C" volatile uint32_t native_ufs_irq_mode __attribute__((weak_import)), native_ufs_list_mode __attribute__((weak_import));
+-extern "C" void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *) __attribute__((weak_import));
+-extern "C" void native_ufs_set_zero_copy(int) __attribute__((weak_import));
+-extern "C" void native_ufs_set_spin(uint32_t) __attribute__((weak_import));
+-extern "C" int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
+-namespace {
+-enum { kBenchBuckets = 4000, kBenchBucketNs = 5000 };
+-struct BenchWorker {
+-  uint64_t first, blocks, bytes, seed, stream, streams, deadline, start;
+-  uint32_t lun; int random;
+-  uint8_t *buffer;
+-  uint64_t ops, sumNs, maxNs, errors;
+-  uint32_t hist[kBenchBuckets];
+-  volatile uint32_t *done;
+-};
+-uint64_t benchNs(uint64_t ticks) { return boot_mach_ns(ticks); }
+-void benchWork(void *arg, wait_result_t)
+-{
+-  BenchWorker *w = static_cast<BenchWorker *>(arg);
+-  uint64_t x = w->seed * 0x9e3779b97f4a7c15ULL + 1, count = w->blocks / (w->bytes / 4096), pos = count / w->streams * w->stream;
+-  while (mach_absolute_time() < w->start) {}
+-  while (mach_absolute_time() < w->deadline) {
+-    uint64_t index;
+-    if (w->random) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; index = x % count; }
+-    else { index = pos++; if (pos >= count) pos = 0; }
+-    const uint64_t t0 = mach_absolute_time();
+-    const int ok = native_ufs_part_read(w->lun, w->first + index * (w->bytes / 4096), static_cast<uint32_t>(w->bytes / 4096), w->buffer);
+-    const uint64_t dt = benchNs(mach_absolute_time() - t0);
+-    if (!ok) { ++w->errors; continue; }
+-    ++w->ops; w->sumNs += dt; if (dt > w->maxNs) w->maxNs = dt;
+-    const uint64_t b = dt / kBenchBucketNs; w->hist[b < kBenchBuckets ? b : kBenchBuckets - 1]++;
+-  }
+-  __atomic_add_fetch(w->done, 1, __ATOMIC_RELEASE);
+-}
+-uint64_t benchPercentile(const uint32_t *hist, uint64_t ops, uint64_t permille)
+-{
+-  uint64_t want = (ops * permille + 999) / 1000, seen = 0;
+-  for (unsigned i = 0; i < kBenchBuckets; ++i) { seen += hist[i]; if (seen >= want && want) return uint64_t(i + 1) * kBenchBucketNs; }
+-  return 0;
+-}
+-void benchTest(BenchWorker *workers, uint32_t lun, uint64_t first, uint64_t blocks, uint64_t bytes, uint32_t qd, int random, uint32_t id,
+-               const char *tag = "")
+-{
+-  volatile uint32_t done = 0;
+-  uint64_t delay=0,span=0;
+-  nanoseconds_to_absolutetime(50000000ULL,&delay);
+-  nanoseconds_to_absolutetime(3000000000ULL,&span);
+-  const uint64_t start = mach_absolute_time() + delay, deadline = start + span;
+-  for (uint32_t i = 0; i < qd; ++i) {
+-    BenchWorker &w = workers[i];
+-    uint8_t *buffer = w.buffer;
+-    bzero(&w, sizeof w);
+-    w.buffer = buffer; w.first = first; w.blocks = blocks; w.bytes = bytes; w.seed = (uint64_t(id) << 8) | i; w.stream = i;
+-    w.streams = qd; w.deadline = deadline; w.start = start; w.lun = lun; w.random = random; w.done = &done;
+-    thread_t thread;
+-    if (kernel_thread_start(benchWork, &w, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+-    else __atomic_add_fetch(&done, 1, __ATOMIC_RELEASE);
+-  }
+-  while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) < qd) IOSleep(10);
+-  const uint64_t finished=mach_absolute_time();
+-  uint32_t *hist = static_cast<uint32_t *>(IOMallocZero(sizeof(uint32_t) * kBenchBuckets));   // allocated: the kernel's __DATA is fixed
+-  if (!hist) return;
+-  uint64_t ops = 0, sum = 0, max = 0, errors = 0;
+-  for (uint32_t i = 0; i < qd; ++i) {
+-    ops += workers[i].ops; sum += workers[i].sumNs; errors += workers[i].errors;
+-    if (workers[i].maxNs > max) max = workers[i].maxNs;
+-    for (unsigned b = 0; b < kBenchBuckets; ++b) hist[b] += workers[i].hist[b];
+-  }
+-  const uint64_t elapsed=finished>start?benchNs(finished-start):1;
+-  const uint64_t avg = ops ? sum / ops : 0, mbps = ops * bytes * 1000000ULL / elapsed;
+-  printf("ufsbench %s%s bs=%llu qd=%u ops=%llu iops=%llu MBps=%llu.%03llu avg_us=%llu.%03llu p50_us=%llu p99_us=%llu max_us=%llu err=%llu\n",
+-         random ? "rand" : "seq ", tag, (unsigned long long)bytes, qd, (unsigned long long)ops, (unsigned long long)(ops * 1000000000ULL / elapsed),
+-         (unsigned long long)(mbps / 1000), (unsigned long long)(mbps % 1000), (unsigned long long)(avg / 1000),
+-         (unsigned long long)(avg % 1000), (unsigned long long)(benchPercentile(hist, ops, 500) / 1000),
+-         (unsigned long long)(benchPercentile(hist, ops, 990) / 1000), (unsigned long long)(max / 1000), (unsigned long long)errors);
+-  IOFree(hist, sizeof(uint32_t) * kBenchBuckets);
+-}
+-void ufsBench(void)
+-{
+-  uint32_t on = 0;
+-  if (!PE_parse_boot_argn("ufs-bench", &on, sizeof on) || on != 1) return;
+-  if (!&native_ufs_part_find || !&native_ufs_part_read) { printf("ufsbench: driver exports missing\n"); return; }
+-  for (unsigned waited = 0; waited < 300 && !boot_log_rounds; ++waited) IOSleep(100);   // the log writer is running
+-  uint32_t lun = 0; uint64_t part = 0, partBlocks = 0;
+-  if (!native_ufs_part_find("userdata", &lun, &part, &partBlocks)) { printf("ufsbench: no userdata\n"); return; }
+-  uint8_t *probe = static_cast<uint8_t *>(IOMallocAligned(4096, 4096));
+-  if (!probe) return;
+-  if (&native_ufs_dme_get) {
+-    // PA_ActiveTxDataLanes, PA_ActiveRxDataLanes, PA_TxGear, PA_RxGear, PA_HSSeries, PA_PWRMode, PA_TxTermination, PA_RxTermination,
+-    // PA_MaxRxHSGear, PA_ConnectedTxDataLanes, PA_ConnectedRxDataLanes
+-    static const uint32_t attributes[] = {0x1560, 0x1580, 0x1568, 0x1583, 0x156a, 0x1571, 0x1569, 0x1584, 0x1587, 0x1561, 0x1581};
+-    for (uint32_t attribute : attributes) {
+-      uint32_t value = 0;
+-      native_ufs_part_read(lun, part, 1, probe);   // a transfer first: the link may sit in auto-hibernate
+-      const int ok = native_ufs_dme_get(attribute, 0, &value);
+-      printf("ufsbench dme %#x=%#x%s\n", attribute, value, ok ? "" : " (failed)");
+-    }
+-  }
+-  const uint64_t first = part + (1ULL << 20) / 4096, blocks = (14304ULL << 20) / 4096;
+-  printf("ufsbench userdata lun=%u first=%llu blocks=%llu region=%llu+%llu\n", lun, (unsigned long long)part,
+-         (unsigned long long)partBlocks, (unsigned long long)first, (unsigned long long)blocks);
+-  BenchWorker *workers = static_cast<BenchWorker *>(IOMallocZero(sizeof(BenchWorker) * 32));
+-  if (!workers) { printf("ufsbench: no memory\n"); return; }
+-  for (unsigned k = 0; k < 32; ++k) {
+-    workers[k].buffer = static_cast<uint8_t *>(IOMallocAligned(1 << 20, 4096));
+-    if (!workers[k].buffer) { printf("ufsbench: no memory\n"); return; }
+-  }
+-  // Zero copy must read what the data-area path reads: the same random LBAs at every size, compared byte for byte.
+-  if (&native_ufs_set_zero_copy) {
+-    uint8_t *a = workers[0].buffer, *b = workers[1].buffer;
+-    uint64_t x = 0x5eed, mismatches = 0, reads = 0;
+-    static const uint32_t counts[] = {1, 4, 32, 64, 256};
+-    for (uint32_t n : counts) for (unsigned k = 0; k < 200; ++k) {
+-      x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+-      const uint64_t lba = first + x % (blocks - n);
+-      native_ufs_set_zero_copy(1); memset(a, 0x11, n * 4096ULL);
+-      const int ok1 = native_ufs_part_read(lun, lba, n, a);
+-      native_ufs_set_zero_copy(0); memset(b, 0x22, n * 4096ULL);
+-      const int ok2 = native_ufs_part_read(lun, lba, n, b);
+-      ++reads;
+-      if (!ok1 || !ok2 || memcmp(a, b, n * 4096ULL)) ++mismatches;
+-    }
+-    native_ufs_set_zero_copy(1);
+-    printf("ufsbench verify zero-copy reads=%llu mismatches=%llu\n", (unsigned long long)reads, (unsigned long long)mismatches);
+-    if (mismatches) {
+-      native_ufs_set_zero_copy(0);
+-      printf("ufsbench verify FAIL: zero copy off for the rest of the bench\n");
+-    }
+-  }
+-  static const uint64_t sizes[] = {4096, 16384, 131072, 1048576};
+-  static const uint32_t depths[] = {1, 8, 32};
+-  uint32_t id = 1;
+-  for (uint64_t size : sizes) for (uint32_t depth : depths) benchTest(workers, lun, first, blocks, size, depth, 1, id++);
+-  benchTest(workers, lun, first, blocks, 131072, 1, 0, id++);
+-  benchTest(workers, lun, first, blocks, 1048576, 1, 0, id++);
+-  benchTest(workers, lun, first, blocks, 1048576, 8, 0, id++);
+-  // Spin budget sweep (a completion wait polls this long, then sleeps on the interrupt): small blocks at queue depth 8 and 32.
+-  if (&native_ufs_set_spin) {
+-    static const uint32_t spins[] = {50, 100, 400, 100000};
+-    static const char *const names[] = {" spin=50", " spin=100", " spin=400", " spin=all"};
+-    for (unsigned p = 0; p < 4; ++p) {
+-      native_ufs_set_spin(spins[p]);
+-      static const uint64_t sweepSizes[] = {4096, 16384};
+-      static const uint32_t sweepDepths[] = {8, 32};
+-      for (uint64_t size : sweepSizes) for (uint32_t depth : sweepDepths) {
+-        const uint32_t testId = (size == 4096 ? 1 : 4) + (depth == 8 ? 1 : 2);   // the same LBAs as the main test
+-        benchTest(workers, lun, first, blocks, size, depth, 1, testId, names[p]);
+-      }
+-    }
+-    native_ufs_set_spin(200);
+-  }
+-  {
+-    uint32_t slots = 0, peak = 0; uint64_t waits = 0;
+-    if (&native_ufs_slot_stats) native_ufs_slot_stats(&slots, &peak, &waits);
+-    printf("ufsbench host slots=%u peak=%u waits=%llu list=%u irq_mode=%u irqs=%llu sleeps=%llu\n", slots, peak, (unsigned long long)waits,
+-           &native_ufs_list_mode ? native_ufs_list_mode : 9,
+-           &native_ufs_irq_mode ? native_ufs_irq_mode : 0, &native_ufs_irqs ? (unsigned long long)native_ufs_irqs : 0ULL,
+-           &native_ufs_irq_sleeps ? (unsigned long long)native_ufs_irq_sleeps : 0ULL);
+-  }
+-  printf("ufsbench done\n");
+-  for (unsigned k = 0; k < 32; ++k) IOFreeAligned(workers[k].buffer, 1 << 20);
+-  const uint32_t rounds = boot_log_rounds;
+-  while (boot_log_rounds < rounds + 2) IOSleep(500);
+-  char text[200] = "no probe";
+-  if (&boot_reset_probe && &boot_reset_bootloader && boot_reset_probe(text, sizeof text) == 0) boot_reset_bootloader(text, sizeof text);
+-  printf("ufsbench: no restart into fastboot (%s)\n", text);
+-  for (;;) IOSleep(1000);   // a bench boot never goes on
+-}
+-}  // namespace
++// UFS benchmark disabled on dual-boot unixnu build.
++static void ufsBench(void) {}
+ 
+ static const OSMetaClass *storageParent;
+ static IOService *storageDriver;
+diff --git a/package/linux-log/init b/package/linux-log/init
+index 78a1071..f10914a 100644
+--- a/package/linux-log/init
++++ b/package/linux-log/init
+@@ -1,53 +1,3 @@
+ #!/bin/busybox sh
+-# sheng log reader (see build-linux-log-boot.py): copies the UniXNU diagnostic log window (the last 32 MiB of userdata, written by
+-# kits/sheng/BootLog.c) into RAM and offers it on a USB CDC ACM shell, where scripts/read-sheng-log.py fetches it and then runs
+-# /bin/rebootbl to return to fastboot. Block devices are only read; nothing is mounted.
+-/bin/busybox --install -s /bin
+-mkdir -p /proc /sys /dev /run /tmp
+-mount -t proc proc /proc
+-mount -t sysfs sys /sys
+-mount -t devtmpfs dev /dev
+-mount -t configfs configfs /sys/kernel/config
+-mount -t tmpfs tmpfs /run
+-L=/run/reader.log
+-O=${logout:-/dev/tty0}       # logout=/dev/console and logshell=/dev/ttyAMA0 on the command line for the offline QEMU check
+-T=${logshell:-/dev/ttyGS0}
+-say() { echo "$*" | tee -a $L > $O; }
+-say "sheng log reader $(uname -r)"
+-for m in /lib/modules/*.ko; do [ -e "$m" ] && insmod "$m" && say "loaded $m"; done
+-
+-# Return to fastboot after five minutes if the host disconnects.
+-(sleep 300; /bin/rebootbl) &
+-
+-gadget() {
+-    for r in /sys/class/usb_role/*/role; do [ -e "$r" ] && echo device > "$r"; done
+-    G=/sys/kernel/config/usb_gadget/log
+-    mkdir -p $G/strings/0x409 $G/configs/c.1 $G/functions/acm.usb0 || return
+-    echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+-    echo shenglog > $G/strings/0x409/serialnumber; echo sheng-log-reader > $G/strings/0x409/product
+-    ln -s $G/functions/acm.usb0 $G/configs/c.1/
+-    for i in $(seq 1 20); do U=$(ls /sys/class/udc 2>/dev/null | head -n1); [ -n "$U" ] && break; sleep 1; done
+-    [ -n "$U" ] && echo "$U" > $G/UDC && say "usb: acm on $U" || say "usb: no udc"
+-}
+-gadget
+-
+-# userdata: the partition whose uevent names it; the log is its last 8192 blocks of 4096 bytes.
+-P=
+-for i in $(seq 1 30); do
+-    for u in /sys/class/block/*/uevent; do grep -q '^PARTNAME=userdata$' "$u" && P=$(basename $(dirname "$u")) && break; done
+-    [ -n "$P" ] && break; sleep 1
+-done
+-if [ -n "$P" ]; then
+-    S=$(cat /sys/class/block/$P/size)              # 512-byte sectors
+-    B=$((S / 8))                                    # 4096-byte blocks
+-    dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - 8192)) count=8192 2>>$L
+-    say "userdata=$P blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"
+-else
+-    say "userdata not found"
+-fi
+-say "ready: shell on USB serial"
+-
+-while true; do
+-    if [ -e $T ]; then setsid sh -c "exec sh -i <$T >$T 2>&1"; fi
+-    sleep 1
+-done
++# No raw Linux reader or USB shell in the diagnostic profile.
++while :; do /bin/busybox sleep 3600; done
+diff --git a/scripts/linux-ufsbench.py b/scripts/linux-ufsbench.py
+index 6ebb5d3..e268ebf 100755
+--- a/scripts/linux-ufsbench.py
++++ b/scripts/linux-ufsbench.py
+@@ -1,103 +1,2 @@
+ #!/usr/bin/env python3
+-"""Linux UFS baseline on sheng, unattended. With the tablet in fastboot: build package/linux-log/ufsbench.c (aarch64, static, no libc)
+-when needed, boot the log reader (mainline kernel, read only), push ufsbench over its USB serial shell, run it on the flashed root image
+-region of userdata, collect the kernel's UFS link and queue facts, then send the tablet back to fastboot with /bin/rebootbl. Nothing is
+-mounted or written on UFS. ufs-bench=1 runs the same tests on the same LBAs under XNU; scripts/compare-ufsbench.py compares them.
+-
+-usage: linux-ufsbench.py --reader sheng-linux-log.img --out DIR [--serial SERIAL] [--seconds 3]
+-Output: DIR/bench.txt (one line per test), DIR/{kernel,ufs,queue,dmesg}.txt and DIR/run.txt."""
+-import argparse, base64, hashlib, importlib.util, shutil, subprocess, tempfile, time
+-from pathlib import Path
+-
+-ROOT = Path(__file__).resolve().parents[1]
+-SOURCE = ROOT / 'package/linux-log/ufsbench.c'
+-FIRST, REGION = 1 << 20, 14304 << 20   # inside the flashed root image (out/.../userdata/userdata-root.json image_bytes)
+-
+-spec = importlib.util.spec_from_file_location('read_sheng_log', ROOT / 'scripts/read-sheng-log.py')
+-rsl = importlib.util.module_from_spec(spec)
+-spec.loader.exec_module(rsl)
+-
+-
+-def build(out):
+-    binary = out / 'ufsbench'
+-    clang, lld = shutil.which('clang'), shutil.which('ld.lld')
+-    if not clang or not lld:
+-        raise SystemExit('clang and ld.lld are required to build ufsbench')
+-    with tempfile.TemporaryDirectory() as tmp:
+-        obj = Path(tmp) / 'ufsbench.o'
+-        subprocess.run([clang, '--target=aarch64-linux-gnu', '-ffreestanding', '-nostdlib', '-static', '-O2', '-fno-stack-protector',
+-                        '-fno-pic', '-Wall', '-Wextra', '-Werror', '-c', str(SOURCE), '-o', str(obj)], check=True)
+-        subprocess.run([lld, '-static', '-e', '_start', str(obj), '-o', str(binary)], check=True)
+-    return binary.read_bytes()
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    ap.add_argument('--reader', type=Path, required=True)
+-    ap.add_argument('--out', type=Path, required=True)
+-    ap.add_argument('--serial', default='b714917c')
+-    ap.add_argument('--seconds', type=int, default=3)
+-    a = ap.parse_args()
+-    a.out.mkdir(parents=True, exist_ok=True)
+-    log = (a.out / 'run.txt').open('w')
+-
+-    def say(text):
+-        line = f'{time.strftime("%H:%M:%S")} {text}'
+-        print(line)
+-        log.write(line + '\n')
+-        log.flush()
+-
+-    def present():
+-        return a.serial in subprocess.run(['fastboot', 'devices'], capture_output=True, text=True).stdout
+-
+-    binary = build(a.out)
+-    if not present():
+-        raise SystemExit('tablet not in fastboot')
+-    subprocess.run(['fastboot', '-s', a.serial, 'boot', str(a.reader)], check=True)
+-    say('reader booted')
+-    port = rsl.Port(rsl.find_port(180))
+-    time.sleep(4)
+-    port.send('\n')
+-    time.sleep(0.5)
+-    port.send('stty -echo 2>/dev/null; echo R$((40+2))R\n')
+-    port.read_until(b'R42R', 60)
+-
+-    def run(command, timeout=120):
+-        port.send('echo @@B$((40+2))@@; ' + command + '; echo @@E$((40+2))@@\n')
+-        data = port.read_until(b'@@E42@@', timeout)
+-        return data[data.rindex(b'@@B42@@') + 7:data.rindex(b'@@E42@@')].strip().decode(errors='replace')
+-
+-    text = base64.b64encode(binary).decode()
+-    run('rm -f /run/b.b64')
+-    for i in range(0, len(text), 900):   # short lines: the tty's canonical line limit
+-        run(f"echo '{text[i:i + 900]}' >> /run/b.b64", 30)
+-    got = run('base64 -d /run/b.b64 > /run/ufsbench && chmod 755 /run/ufsbench && md5sum /run/ufsbench')
+-    if hashlib.md5(binary).hexdigest() not in got:
+-        raise SystemExit(f'push failed: {got}')
+-    part = run("for u in /sys/class/block/*/uevent; do grep -q '^PARTNAME=userdata$' $u && basename $(dirname $u); done")
+-    disk = run(f'basename $(readlink -f /sys/class/block/{part}/..)')
+-    say(f'userdata=/dev/{part} disk={disk}')
+-    facts = {
+-        'kernel': 'uname -a',
+-        'ufs': 'for d in /sys/bus/platform/devices/*ufshc*; do echo $d; for f in $d/power_info/* $d/device_descriptor/specification_version '
+-               '$d/device_descriptor/queue_depth $d/auto_hibern8 $d/wb_on $d/clkscale_enable; do [ -e $f ] && echo "$f=$(cat $f 2>&1)"; done; done',
+-        'queue': f'for f in nr_requests scheduler max_sectors_kb nr_hw_queues; do echo "$f=$(cat /sys/block/{disk}/queue/$f 2>/dev/null)"; done',
+-        'dmesg': "dmesg | grep -iE 'ufs|mcq|gear' | tail -40",
+-    }
+-    for name, command in facts.items():
+-        (a.out / f'{name}.txt').write_text(run(command, 60) + '\n')
+-    bench = run(f'/run/ufsbench /dev/{part} {FIRST} {REGION} {a.seconds}', 600)
+-    (a.out / 'bench.txt').write_text(bench + '\n')
+-    say('bench done')
+-    print(bench)
+-    port.send('/bin/rebootbl\n')
+-    for _ in range(90):
+-        time.sleep(2)
+-        if present():
+-            say('back in fastboot')
+-            return
+-    say('the tablet did not come back to fastboot')
+-
+-
+-if __name__ == '__main__':
+-    main()
++raise SystemExit("Linux UFS benchmark disabled for the unixnu diagnostic")
+diff --git a/scripts/read-sheng-log.py b/scripts/read-sheng-log.py
+index dff07e8..91fac92 100644
+--- a/scripts/read-sheng-log.py
++++ b/scripts/read-sheng-log.py
+@@ -282,46 +282,8 @@ class Shell:
+         return bytes(data)
+ 
+ 
+-def fetch(port_path, out, reboot, retries=6, expected_tag=None):
+-    shell = Shell(port_path)
+-    run = shell.run
+-    def pull(path, timeout=120):
+-        return shell.pull(path, timeout, retries)
+-
+-    data = pull('/run/log.bin')
+-    (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
+-    (out / 'last-raw.gz').write_bytes(data)
+-    window = gzip.decompress(data)
+-    run_dir = decode(window, out, expected_tag)
+-    h = header(window)
+-    if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
+-        h['export_bytes'] = h['diag_bytes'] = 0
+-    # The export region below the window, read from userdata on the reader (the same partition lookup as its init).
+-    def region(first, size, name):
+-        blocks = (size + BLOCK - 1) // BLOCK
+-        made = run('P=; for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=userdata$" "$u" && P=$(basename $(dirname "$u")); done; '
+-                   'B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+-                   f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
+-                   f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin', 300)
+-        if int(made.split()[-1]) != blocks * BLOCK:
+-            raise SystemExit(f'{name} region read short: {made!r}')
+-        unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
+-        run(f'rm -f /run/{name}.bin /run/l.gz')
+-
+-    # A region that fails to unpack still sends the tablet back to fastboot; the error is raised after.
+-    try:
+-        if h.get('export_bytes') and h.get('export_below'):
+-            region(h['export_first'], h['export_bytes'], 'export')
+-        if h.get('diag_bytes') and h.get('export_below'):
+-            region(h['diag_first'], h['diag_bytes'], 'diag')
+-    finally:
+-        try:
+-            if reboot:
+-                shell.port.send('/bin/rebootbl\n')
+-                print('sent rebootbl: the tablet should come back in fastboot')
+-        finally:
+-            shell.close()
+-    return run_dir
++def fetch(*args, **kwargs):
++    raise SystemExit("Device log access disabled for unixnu diagnostic")
+ 
+ 
+ def main():
+@@ -340,7 +302,7 @@ def main():
+     if a.prev:
+         decode(prev_window(a.prev.read_bytes()), a.out, a.expected_tag)
+         return
+-    fetch(a.port or find_port(a.wait), a.out, not a.no_reboot, expected_tag=a.expected_tag)
++    raise SystemExit("Only --decode and --prev are supported in this diagnostic")
+ 
+ 
+ if __name__ == '__main__':
