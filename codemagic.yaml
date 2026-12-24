@@ -881,3 +881,301 @@ workflows:
           echo "boot-12gb.img bytes: $(stat -f%z boot-12gb.img) (boot partition 201326592)"
     artifacts:
       - release-artifacts/**
+
+  build-macos-prod-12gb:
+    name: Build UniXNU macOS 12GB prod unixnu-only image (A/B GPT CRC + write fence)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "26.6"
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+        EXPECTED_DEVICE_HEAD: "57c106525f340cb869d4f6f98501bc7a1fcbc054"
+        EXPECTED_UNIXNU_HEAD: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+        EXPECTED_UEFI_HEAD: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+        EXPECTED_NATIVEMETAL_HEAD: "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+        EXPECTED_SHENGUFS_HEAD: "d9cdb02ce0f9a601224612cbbc791dc71c101801"
+        EXPECTED_RAMBLOCK_HEAD: "847e7207056bd9d2b93543b43cc272fdf6ebf57d"
+        EXPECTED_PATCH_DEVICE_SHA: "59b6ae3b797f56eaf4b2aabb818ac8f31153ed70a26dd60120c015ce53573558"
+        EXPECTED_PATCH_SHENGUFS_SHA: "93ef3d9b88a83d41c91af6aaa7e58317e12c6fc6567731f077315b1856e50d03"
+        EXPECTED_PATCH_RAMBLOCK_SHA: "0c26543478b70d7335c586df34d0e1f69d0b8be2d94e29b8bf28b0c6ac33f25f"
+    scripts:
+      - name: 1. Clone locked repos and verify prod patch SHA256s
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h; sw_vers; uname -m; xcodebuild -version
+          WORK="$HOME/unixnu-prod"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          PATCH_DIR="$CM_BUILD_DIR/prod-patches"
+          ls -la "$PATCH_DIR"
+          python3 - "$PATCH_DIR" \
+            "$EXPECTED_PATCH_DEVICE_SHA" \
+            "$EXPECTED_PATCH_SHENGUFS_SHA" \
+            "$EXPECTED_PATCH_RAMBLOCK_SHA" <<'PY'
+          import hashlib, pathlib, sys
+          pdir = pathlib.Path(sys.argv[1])
+          expected = {
+              "device.patch": sys.argv[2],
+              "ShengUfs.patch": sys.argv[3],
+              "RamBlock.patch": sys.argv[4],
+          }
+          for name, want in expected.items():
+              fp = pdir / name
+              if not fp.is_file():
+                  raise SystemExit(f"ERROR: missing patch {fp}")
+              got = hashlib.sha256(fp.read_bytes()).hexdigest()
+              print(f"patch {name}: {fp.stat().st_size} B sha256={got}")
+              if got != want:
+                  raise SystemExit(f"ERROR: patch {name} sha256 mismatch: got {got} != {want}")
+          print("All 3 prod patches verified OK.")
+          PY
+
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU-sheng.git device
+          git -C device checkout "$EXPECTED_DEVICE_HEAD"
+          git -C device submodule update --init --recursive
+
+          git clone --recurse-submodules https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout "$EXPECTED_UNIXNU_HEAD"
+          git -C UniXNU submodule update --init --recursive
+
+          git clone --recurse-submodules https://github.com/UniXNU/NativeMetal.git NativeMetal
+          git -C NativeMetal checkout "$EXPECTED_NATIVEMETAL_HEAD"
+
+          git clone https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng checkout "$EXPECTED_UEFI_HEAD"
+
+          DEV_H=$(git -C device rev-parse HEAD)
+          UNX_H=$(git -C UniXNU rev-parse HEAD)
+          UEF_H=$(git -C uefi-sheng rev-parse HEAD)
+          NM_H=$(git -C NativeMetal rev-parse HEAD)
+          UFS_H=$(git -C device/drivers/ShengUfs rev-parse HEAD)
+          RB_H=$(git -C UniXNU/drivers/RamBlock rev-parse HEAD)
+          echo "device HEAD:      $DEV_H"
+          echo "UniXNU HEAD:      $UNX_H"
+          echo "uefi-sheng HEAD:  $UEF_H"
+          echo "NativeMetal HEAD: $NM_H"
+          echo "ShengUfs HEAD:    $UFS_H"
+          echo "RamBlock HEAD:    $RB_H"
+          [ "$DEV_H" = "$EXPECTED_DEVICE_HEAD" ] || { echo "ERROR: device HEAD mismatch" >&2; exit 1; }
+          [ "$UNX_H" = "$EXPECTED_UNIXNU_HEAD" ] || { echo "ERROR: UniXNU HEAD mismatch" >&2; exit 1; }
+          [ "$UEF_H" = "$EXPECTED_UEFI_HEAD" ] || { echo "ERROR: uefi-sheng HEAD mismatch" >&2; exit 1; }
+          [ "$NM_H" = "$EXPECTED_NATIVEMETAL_HEAD" ] || { echo "ERROR: NativeMetal HEAD mismatch" >&2; exit 1; }
+          [ "$UFS_H" = "$EXPECTED_SHENGUFS_HEAD" ] || { echo "ERROR: ShengUfs HEAD mismatch" >&2; exit 1; }
+          [ "$RB_H" = "$EXPECTED_RAMBLOCK_HEAD" ] || { echo "ERROR: RamBlock HEAD mismatch" >&2; exit 1; }
+
+      - name: 2. Tools
+        script: |
+          set -euo pipefail
+          cd "$HOME/unixnu-prod"
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef zstd openssl@3 glslang
+          brew install ipsw rust
+          LLVM_PREFIX=$(brew --prefix llvm); LLD_PREFIX=$(brew --prefix lld); BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"; mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"; done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$CM_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$CM_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$CM_ENV"
+          echo "PATH=$HOME/.local/bin:$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH" >> "$CM_ENV"
+          RUST_CHANNEL="stable"
+          if [ -f NativeMetal/rust-toolchain.toml ]; then
+            RUST_CHANNEL=$(python3 -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
+          fi
+          echo "Rust channel: $RUST_CHANNEL"
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version; rustc --version
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw unifdef zstd; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
+          echo tools-ok
+
+      - name: 3. Pre-fetch deps on clean repos, then apply 3 prod patches
+        script: |
+          set -euo pipefail
+          WORK="$HOME/unixnu-prod"
+          PATCH_DIR="$CM_BUILD_DIR/prod-patches"
+
+          echo "=== Pre-fetching Ath12kWifi sources ==="
+          if [ -f "$WORK/device/drivers/Ath12kWifi/tools/fetch-sources.py" ] && [ ! -d "$WORK/device/drivers/Ath12kWifi/deps/linux" ]; then
+            python3 "$WORK/device/drivers/Ath12kWifi/tools/fetch-sources.py"
+          fi
+
+          echo "=== Pre-fetching UniXNU feeds and IPSW members (on clean repos) ==="
+          export UNIXNU_PAGE_SIZE=16384
+          export UNIXNU_GPU_BACKEND=native
+          export UNIXNU_UNIQUE_CHIP_ID=00000001
+          python3 "$WORK/UniXNU/unixnu" fetch -D "$WORK/device" --os macos-27 --uefi "$WORK/uefi-sheng"
+          python3 "$WORK/UniXNU/unixnu" ipsw fetch -D "$WORK/device" --os macos-27
+
+          echo "=== Applying 3 prod 1a6da73 patches directly to working copies ==="
+          git -C "$WORK/device" apply --check "$PATCH_DIR/device.patch"
+          git -C "$WORK/device" apply "$PATCH_DIR/device.patch"
+
+          git -C "$WORK/device/drivers/ShengUfs" apply --check "$PATCH_DIR/ShengUfs.patch"
+          git -C "$WORK/device/drivers/ShengUfs" apply "$PATCH_DIR/ShengUfs.patch"
+
+          git -C "$WORK/UniXNU/drivers/RamBlock" apply --check "$PATCH_DIR/RamBlock.patch"
+          git -C "$WORK/UniXNU/drivers/RamBlock" apply "$PATCH_DIR/RamBlock.patch"
+
+          echo "=== Verifying patched working-copy file SHA256s ==="
+          python3 - "$WORK" <<'PY'
+          import hashlib, pathlib, sys
+          work = pathlib.Path(sys.argv[1])
+          expected = {
+              "device/board.toml": "0be1b740298f6d4ff0a589c1ff082559d65a78ede52ca5a20d9cd4d6b03df7c9",
+              "device/package/SourceStorage.cpp": "481aa4d51fbbb34f8b98c0c03669e9c955e9731caf8edd56d2a56768b648741b",
+              "device/drivers/ShengUfs/NativeUfs.cpp": "76881f8e039775789f118038af9bb481f6f3312847ab2067477c87fa17d38b71",
+              "device/drivers/ShengUfs/RootCommands.h": "a9fce4a99ed41d3aac43de1d391ef82d33708df4a205fc7165ecc129f01f8eac",
+              "device/drivers/ShengUfs/RootLayout.h": "2b1b49ffe6ee65fbb554090ee5e5a43ce06dea770b4620346fb6e670edad74fc",
+              "device/drivers/ShengUfs/ShengDiag.h": "7c6fdd0955a2991309d78f8d81102142129c9ab458c3e2278376c1f3eb7ffc6a",
+              "UniXNU/drivers/RamBlock/NativeRamBlock.cpp": "056db4ce495b1e718ec50c2d9b9c4e0a3f1d2cc3cbd05b16d63e55f2f31766cd",
+          }
+          for rel, want in expected.items():
+              fp = work / rel
+              if not fp.is_file():
+                  raise SystemExit(f"ERROR: missing patched file {fp}")
+              got = hashlib.sha256(fp.read_bytes()).hexdigest()
+              print(f"OK {rel}: {fp.stat().st_size} B sha256={got}")
+              if got != want:
+                  raise SystemExit(f"ERROR: patched file {rel} sha256 mismatch: got {got} != {want}")
+          print("All 7 patched working-copy files match 1a6da73.")
+          PY
+
+      - name: 4. Build macOS 12GB prod package (--no-deps)
+        script: |
+          set -euo pipefail
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
+          cd "$HOME/unixnu-prod/device"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
+          export UNIXNU_UNIQUE_CHIP_ID=00000001
+          export UNIXNU_LAB_PASSWORD=password
+          export UNIXNU_DATA_GIB=320
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data --no-deps
+          date -u '+%Y-%m-%dT%H:%M:%SZ'; df -h
+
+      - name: 5. Post-build hard assertions and collect artifacts
+        script: |
+          set -euo pipefail
+          WORK="$HOME/unixnu-prod"
+          WD="$WORK/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          OUT="$CM_BUILD_DIR/release-artifacts"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          mtype -i "$WD/payload/payload.img" ::EFI/UniXNU/unixnu.toml > "$OUT/unixnu.toml"
+
+          python3 - "$WORK" "$WD" "$OUT" <<'PY' | tee "$OUT/prod-verify.txt"
+          import hashlib, json, pathlib, shutil, struct, sys, tomllib, zlib
+
+          work = pathlib.Path(sys.argv[1])
+          wd = pathlib.Path(sys.argv[2])
+          out = pathlib.Path(sys.argv[3])
+
+          # 1. Re-verify all 7 patched working-copy files stayed intact after build.
+          expected_files = {
+              "device/board.toml": "0be1b740298f6d4ff0a589c1ff082559d65a78ede52ca5a20d9cd4d6b03df7c9",
+              "device/package/SourceStorage.cpp": "481aa4d51fbbb34f8b98c0c03669e9c955e9731caf8edd56d2a56768b648741b",
+              "device/drivers/ShengUfs/NativeUfs.cpp": "76881f8e039775789f118038af9bb481f6f3312847ab2067477c87fa17d38b71",
+              "device/drivers/ShengUfs/RootCommands.h": "a9fce4a99ed41d3aac43de1d391ef82d33708df4a205fc7165ecc129f01f8eac",
+              "device/drivers/ShengUfs/RootLayout.h": "2b1b49ffe6ee65fbb554090ee5e5a43ce06dea770b4620346fb6e670edad74fc",
+              "device/drivers/ShengUfs/ShengDiag.h": "7c6fdd0955a2991309d78f8d81102142129c9ab458c3e2278376c1f3eb7ffc6a",
+              "UniXNU/drivers/RamBlock/NativeRamBlock.cpp": "056db4ce495b1e718ec50c2d9b9c4e0a3f1d2cc3cbd05b16d63e55f2f31766cd",
+          }
+          for rel, want in expected_files.items():
+              got = hashlib.sha256((work / rel).read_bytes()).hexdigest()
+              assert got == want, f"WORKING COPY MODIFIED/RESET: {rel} got={got} want={want}"
+              print(f"PASS workcopy {rel} sha256={got}")
+
+          # 2. Verify sheng-source-storage/report.json sources SHA256.
+          rep_path = wd / "tree/build/sheng-source-storage/report.json"
+          if not rep_path.is_file():
+              matches = sorted(work.rglob("sheng-source-storage/report.json"))
+              assert matches, "sheng-source-storage/report.json not found!"
+              rep_path = matches[0]
+          print(f"Using report.json: {rep_path}")
+          shutil.copyfile(rep_path, out / "sheng-source-storage-report.json")
+          report = json.loads(rep_path.read_text())
+          sources = report.get("sources", {})
+          must_match = {
+              "NativeUfs.cpp": "76881f8e039775789f118038af9bb481f6f3312847ab2067477c87fa17d38b71",
+              "NativeRamBlock.cpp": "056db4ce495b1e718ec50c2d9b9c4e0a3f1d2cc3cbd05b16d63e55f2f31766cd",
+              "SourceStorage.cpp": "481aa4d51fbbb34f8b98c0c03669e9c955e9731caf8edd56d2a56768b648741b",
+          }
+          for suffix, want in must_match.items():
+              hits = [(k, v) for k, v in sources.items() if k.endswith("/" + suffix) or k == suffix]
+              assert len(hits) == 1, f"Expected 1 entry for {suffix} in report.json, got {hits}"
+              k, got = hits[0]
+              assert got == want, f"report.json {k} sha256 mismatch: got={got} want={want}"
+              print(f"PASS report.json {suffix} sha256={got} ({k})")
+
+          # 3. Verify kernel.macho contains prod unixnu-only strings and no diag panic string.
+          kdata = (wd / "kernel/kernel.macho").read_bytes()
+          forbidden_diag = b"SHENG-DIAG: unixnu #30 verified"
+          assert forbidden_diag not in kdata, f"kernel.macho unexpectedly contains {forbidden_diag!r}"
+          for needle in (b"unixnu GPT mismatch", b"UFS LUN 0 unixnu window, read-only"):
+              pos = kdata.find(needle)
+              assert pos != -1, f"kernel.macho missing prod string {needle!r}"
+              print(f"PASS kernel.macho contains {needle!r} at offset {pos:#x}")
+          print(f"PASS kernel.macho size={len(kdata)} (no SHENG-DIAG panic string)")
+
+          # 4. Verify payload.img EFI/UniXNU/unixnu.toml menu & args.
+          toml_text = (out / "unixnu.toml").read_text(encoding="utf-8")
+          doc = tomllib.loads(toml_text)
+          assert doc["boot"]["timeout"] == 15, f"bad timeout: {doc['boot']['timeout']}"
+          entry_ids = [e["id"] for e in doc["entry"]]
+          assert entry_ids == ["xnu", "install", "reset", "shutdown"], f"bad entries: {entry_ids}"
+          install = next(e for e in doc["entry"] if e["id"] == "install")
+          assert install["title"] == "Initialize macOS Data and boot", f"bad install title: {install['title']}"
+          assert install["confirm_args"] == ["data-reset=1"], f"bad install confirm_args: {install['confirm_args']}"
+          xnu_args = doc["entry"][0]["args"].split()
+          for req in ("log=1", "data-persist=2"):
+              assert req in xnu_args, f"missing required arg {req!r}"
+          for bad in ("vc-text=1", "log=0", "data-persist=0", "data-persist=1"):
+              assert bad not in xnu_args, f"forbidden arg {bad!r}"
+          print(f"PASS unixnu.toml timeout=15 entries={entry_ids} install=data-reset=1 args_count={len(xnu_args)}")
+
+          # 5. Verify boot-12gb.img structure, BootShim mailbox, UNXNFAT1, and splash_region.
+          boot_path = wd / "boot/boot-12gb.img"
+          boot = boot_path.read_bytes()
+          assert len(boot) <= 201326592, f"boot-12gb.img too large: {len(boot)}"
+          assert boot[:8] == b"ANDROID!", "bad ANDROID! magic"
+          hv = struct.unpack_from("<I", boot, 40)[0]
+          ksize, rsize, os_ver, hsz = struct.unpack_from("<4I", boot, 8)
+          assert hv == 4 and rsize == 0, f"bad v4 header: hv={hv} rsize={rsize}"
+          dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          raw = dec.decompress(boot[4096:4096 + ksize])
+          assert dec.eof, "gzip did not reach EOF"
+          dtb = dec.unused_data
+          assert dtb[:4] == b"\xd0\x0d\xfe\xed" and struct.unpack_from(">I", dtb, 4)[0] == len(dtb), "bad appended DTB"
+          fvh = raw.find(b"_FVH")
+          assert fvh == 0x178, f"unexpected _FVH offset {fvh:#x} (expected 0x178 for 0x150 BootShim)"
+          shim = raw[:0x150]
+          assert b"UNXNFAT1" in shim and b"UNXNRDK1" in shim and struct.pack("<I", 0xA70FF000) in shim, "BootShim missing mailbox"
+          assert raw[0x300150:0x300158] == b"UNXNFAT1", f"missing UNXNFAT1 at 0x300150 (got {raw[0x300150:0x300158]!r})"
+          assert b"splash_region" in dtb and b"cont_splash_region" in dtb, "DTB missing splash_region"
+          assert struct.pack(">4I", 0, 0xb8000000, 0, 0x2b00000) in dtb, "DTB missing splash_region reg"
+          fd_sha = hashlib.sha256(raw[0x150:0x300150]).hexdigest()
+          boot_sha = hashlib.sha256(boot).hexdigest()
+          print(f"PASS boot-12gb.img size={len(boot)} sha256={boot_sha} fd_sha256={fd_sha} dtb_len={len(dtb)}")
+          print("ALL PROD HARD ASSERTIONS PASSED.")
+          PY
+
+          cp "$WD/boot/boot-12gb.img" "$OUT/"
+          cp "$WD/payload/payload.img" "$OUT/"
+          cp "$WD/kernel/kernel.macho" "$OUT/"
+          cp "$WD/package.manifest.json" "$OUT/"
+          cp "$WD/runtime/data.dbr" "$OUT/"
+          cp "$WD/runtime/inputs.json" "$OUT/"
+          cd "$OUT"
+          ls -la
+          shasum -a 256 * | tee manifest.txt
+          echo "boot-12gb.img bytes: $(stat -f%z boot-12gb.img) (boot partition 201326592)"
+    artifacts:
+      - release-artifacts/**
