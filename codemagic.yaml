@@ -899,7 +899,7 @@ workflows:
         EXPECTED_SHENGUFS_HEAD: "d9cdb02ce0f9a601224612cbbc791dc71c101801"
         EXPECTED_RAMBLOCK_HEAD: "847e7207056bd9d2b93543b43cc272fdf6ebf57d"
         EXPECTED_PATCH_DEVICE_SHA: "59b6ae3b797f56eaf4b2aabb818ac8f31153ed70a26dd60120c015ce53573558"
-        EXPECTED_PATCH_SHENGUFS_SHA: "93ef3d9b88a83d41c91af6aaa7e58317e12c6fc6567731f077315b1856e50d03"
+        EXPECTED_PATCH_SHENGUFS_SHA: "36e63a3f1cd8208d053e314779248585fa7206e66c105ada92d328ca8a3a4d16"
         EXPECTED_PATCH_RAMBLOCK_SHA: "0c26543478b70d7335c586df34d0e1f69d0b8be2d94e29b8bf28b0c6ac33f25f"
     scripts:
       - name: 1. Clone locked repos and verify prod patch SHA256s
@@ -1013,7 +1013,7 @@ workflows:
           python3 "$WORK/UniXNU/unixnu" fetch -D "$WORK/device" --os macos-27 --uefi "$WORK/uefi-sheng"
           python3 "$WORK/UniXNU/unixnu" ipsw fetch -D "$WORK/device" --os macos-27
 
-          echo "=== Applying 3 prod 1a6da73 patches directly to working copies ==="
+          echo "=== Applying 3 prod 26d2836 patches directly to working copies ==="
           git -C "$WORK/device" apply --check "$PATCH_DIR/device.patch"
           git -C "$WORK/device" apply "$PATCH_DIR/device.patch"
 
@@ -1032,8 +1032,8 @@ workflows:
               "device/package/SourceStorage.cpp": "481aa4d51fbbb34f8b98c0c03669e9c955e9731caf8edd56d2a56768b648741b",
               "device/drivers/ShengUfs/NativeUfs.cpp": "76881f8e039775789f118038af9bb481f6f3312847ab2067477c87fa17d38b71",
               "device/drivers/ShengUfs/RootCommands.h": "a9fce4a99ed41d3aac43de1d391ef82d33708df4a205fc7165ecc129f01f8eac",
-              "device/drivers/ShengUfs/RootLayout.h": "2b1b49ffe6ee65fbb554090ee5e5a43ce06dea770b4620346fb6e670edad74fc",
-              "device/drivers/ShengUfs/ShengDiag.h": "7c6fdd0955a2991309d78f8d81102142129c9ab458c3e2278376c1f3eb7ffc6a",
+              "device/drivers/ShengUfs/RootLayout.h": "570e595c597e929b0e0b96a53005e8446d15de358137e5038ba7e6ecdcc02770",
+              "device/drivers/ShengUfs/ShengDiag.h": "e2cb711e6e3e4064097d8c2aaecce37f8c784fb67967689a1c2be95580d68c8e",
               "UniXNU/drivers/RamBlock/NativeRamBlock.cpp": "056db4ce495b1e718ec50c2d9b9c4e0a3f1d2cc3cbd05b16d63e55f2f31766cd",
           }
           for rel, want in expected.items():
@@ -1044,7 +1044,7 @@ workflows:
               print(f"OK {rel}: {fp.stat().st_size} B sha256={got}")
               if got != want:
                   raise SystemExit(f"ERROR: patched file {rel} sha256 mismatch: got {got} != {want}")
-          print("All 7 patched working-copy files match 1a6da73.")
+          print("All 7 patched working-copy files match 26d2836.")
           PY
 
       - name: 4. Build macOS 12GB prod package (--no-deps)
@@ -1084,8 +1084,8 @@ workflows:
               "device/package/SourceStorage.cpp": "481aa4d51fbbb34f8b98c0c03669e9c955e9731caf8edd56d2a56768b648741b",
               "device/drivers/ShengUfs/NativeUfs.cpp": "76881f8e039775789f118038af9bb481f6f3312847ab2067477c87fa17d38b71",
               "device/drivers/ShengUfs/RootCommands.h": "a9fce4a99ed41d3aac43de1d391ef82d33708df4a205fc7165ecc129f01f8eac",
-              "device/drivers/ShengUfs/RootLayout.h": "2b1b49ffe6ee65fbb554090ee5e5a43ce06dea770b4620346fb6e670edad74fc",
-              "device/drivers/ShengUfs/ShengDiag.h": "7c6fdd0955a2991309d78f8d81102142129c9ab458c3e2278376c1f3eb7ffc6a",
+              "device/drivers/ShengUfs/RootLayout.h": "570e595c597e929b0e0b96a53005e8446d15de358137e5038ba7e6ecdcc02770",
+              "device/drivers/ShengUfs/ShengDiag.h": "e2cb711e6e3e4064097d8c2aaecce37f8c784fb67967689a1c2be95580d68c8e",
               "UniXNU/drivers/RamBlock/NativeRamBlock.cpp": "056db4ce495b1e718ec50c2d9b9c4e0a3f1d2cc3cbd05b16d63e55f2f31766cd",
           }
           for rel, want in expected_files.items():
