@@ -1,0 +1,28 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 1e6c5cf..3df86a6 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -239,7 +239,7 @@ public:
+   // data-reset=1 or 2 (the boot menu's Install and boot) starts the overlay over (the old pages are dropped, not applied); 2 also
+   // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
+   // is kept as it is on any other boot.
+-  static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
++  static bool discardRequested() { return false; } // Never honor data-reset in diagnostics.
+   void attachStore() {
+     if (!gate) return;
+     IOLockLock(gate);
+@@ -251,7 +251,13 @@ public:
+       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
+       const char *why = "";
+       native_data_persist_pages = pages;
+-      native_data_persist_gpt = native_ufs_store_gpt_check();
++      const unsigned gptStatus = native_ufs_store_gpt_check();
++      native_data_persist_gpt = gptStatus;
++      if (gptStatus != 0) {
++        native_data_persist_state = 4;
++        IOLockUnlock(gate);
++        return;
++      }
+       if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
+         native_data_persist_state = 4;
+         IOLog("NativeRamBlock: persistent store refused: %s\n", why);

@@ -1,0 +1,607 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index f35f6a7..0e0bcd2 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1438,6 +1438,7 @@ static void hostConfigureAutoHibern8 (void)
+ }
+ extern "C" int native_ufs_ah8_control (int set, int value)
+ {
++  if (!ShengDiag::writesEnabled()) return -1;
+   if (!gHost.ready || gHost.poisoned || !gHost.hc || !gHost.lock) return -1;
+   if (!set) return static_cast<int> (__atomic_load_n (&gUfsAh8Ms, __ATOMIC_ACQUIRE));
+   if (value < 0 || value > static_cast<int> (kUfsAhitMaxMs)) return -2;
+@@ -1864,6 +1865,13 @@ static bool hostBringUp (const char **why)
+     uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+     uint32_t scsi = 0;
+     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
++      const uint8_t capacityCdb[10] = {0x25};
++      if (hostScsi(0,capacityCdb,10,true,8,500000,&scsi) != kIOReturnSuccess ||
++          !ShengDiag::capacity(0,getBe32(ufsSlot(0).data),getBe32(ufsSlot(0).data+4))) {
++        gHost.ready = false;
++        *why = "unexpected LUN 0 capacity";
++        return false;
++      }
+       gHost.ready = true;
+       if (!probeUfsCoherence (regionSlots, entries, wide, why)) {
+         gHost.ready = false;
+@@ -1871,7 +1879,7 @@ static bool hostBringUp (const char **why)
+       }
+       hostEnableInterrupt ();
+       hostConfigureAutoHibern8 ();
+-      hostConfigureWriteBooster ();
++      if (ShengDiag::writesEnabled()) hostConfigureWriteBooster ();
+       return true;
+     }
+     if (gHost.poisoned) break;
+@@ -1898,7 +1906,7 @@ static uint32_t be32w (const uint8_t *at)
+ 
+ // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
+ // The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
+-// size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
++// size at the END of the unixnu partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
+ // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
+ // the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
+ namespace {
+@@ -1909,13 +1917,13 @@ struct StoreGeometry {
+ };
+ StoreGeometry gStoreGeometry;
+ uint64_t gStoreRegionFirst, gStoreRegionBlocks;
+-// The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
++// The diagnostic log (log=1): always the last 32 MiB of unixnu, so the Data store's place does not depend on logging.
+ constexpr uint64_t kLogReserveBlocks = 8192;
+ // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
+ // part of the log's write window, so the store ends below both.
+ constexpr uint64_t kExportBlocks = 65536;
+ uint64_t gLogRegionFirst, gLogRegionBlocks;
+-// The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
++// The reserve at the end of unixnu that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
+ // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
+ // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
+ constexpr uint32_t kDefaultReserveMiB = 1024;
+@@ -1930,17 +1938,9 @@ static uint64_t reserveBlocks (void)
+   return static_cast<uint64_t> (cached);
+ }
+ 
+-static unsigned storeMode (void)
+-{
+-  static int cached = -1;
+-  if (cached < 0) {
+-    uint32_t value = 0;
+-    if (!PE_parse_boot_argn ("data-persist", &value, sizeof (value)) || value > 2) value = 0;
+-    cached = static_cast<int> (value);
+-  }
+-  return static_cast<unsigned> (cached);
+-}
+-}
++static unsigned storeMode (void) { return 0; } // immutable diagnostic
++} // namespace
++extern "C" unsigned native_ufs_store_gpt_check (void);
+ 
+ extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
+ 
+@@ -1949,14 +1949,15 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
+ {
+   const char *reason = "";
+   int ok = 0;
+-  if (!storeMode ()) reason = "off";
++  if (!ShengDiag::writesEnabled() || !storeMode ()) reason = "off";
++  else if (native_ufs_store_gpt_check() != 0) reason = "GPT check failed";
+   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+   else if (gStoreRegionBlocks) reason = "already open";
+   else {
+     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+     const uint64_t reserve = reserveBlocks ();
+-    if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
++    if (blocks != ShengDiag::dataBlocks || reserve != ShengDiag::reserve || reserve >= partition || blocks > partition - reserve) reason = "size";
+     else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
+     else {
+       // The reserve at the end of the partition belongs to the diagnostic log (its last 32 MiB, with the export region below them);
+@@ -2041,6 +2042,7 @@ extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t c
+ 
+ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
+       blocks > gStoreRegionBlocks - rel) return 0;
+   const uint64_t t0 = mach_absolute_time ();
+@@ -2072,6 +2074,7 @@ extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, con
+ 
+ extern "C" int native_ufs_store_sync (void)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
+   const uint64_t t0 = mach_absolute_time ();
+   const int ok = hostSyncCache () == kIOReturnSuccess;
+@@ -2081,11 +2084,13 @@ extern "C" int native_ufs_store_sync (void)
+ 
+ extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
+ {
++  if (!ShengDiag::writesEnabled()) return -1;
+   return hostQueryReadDesc (idn, index, dst, max_bytes, actual_bytes) == kIOReturnSuccess ? 0 : -1;
+ }
+ 
+ extern "C" int native_ufs_rpmb_scsi (const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status)
+ {
++  if (!ShengDiag::writesEnabled()) return -1;
+   if (direction < 0 || direction > 2) return -1;
+   return hostRpmbScsi (cdb, cdb_len, static_cast<unsigned> (direction), buf, bytes, scsi_status) == kIOReturnSuccess ? 0 : -1;
+ }
+@@ -2093,11 +2098,13 @@ extern "C" int native_ufs_rpmb_scsi (const uint8_t *cdb, uint32_t cdb_len, int d
+ // Non-quarantining shared QSEE RPMB pass-through (LU 0xC4, SECURITY PROTOCOL IN/OUT 0xEC/0x0001).
+ extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *rel_wr_count)
+ {
++  if (!ShengDiag::writesEnabled()) return kIOReturnNotPermitted;
+   return hostRpmbInfo (sectors512, rel_wr_count);
+ }
+ 
+ extern "C" int native_ufs_rpmb_transfer (int to_device, void *buf, uint32_t frames)
+ {
++  if (!ShengDiag::writesEnabled()) return kIOReturnNotPermitted;
+   return hostRpmbTransfer (to_device != 0, buf, frames);
+ }
+ 
+@@ -2251,6 +2258,7 @@ extern "C" void native_ufs_dpu_smmu_info (uint32_t out[6])
+ 
+ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+   uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
+   if (!buffer) return 0;
+@@ -2291,6 +2299,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
+ // Reads `blocks` 4096-byte blocks from lba of the LUN (absolute, as native_ufs_part_find returned them).
+ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (!gHost.ready || !dst || !blocks || lun > 5) return 0;
+   while (blocks) {
+     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+@@ -2313,32 +2322,23 @@ extern "C" int native_ufs_extra_fault (uint32_t *out)
+ }
+ 
+ // ---- Diagnostic log window (log=1) --------------------------------------------------------------------------
+-// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of userdata and the kExportBlocks below them, refused
++// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of unixnu and the kExportBlocks below them, refused
+ // unless the partition holds them clear of the flashed root image plus a 4 MiB guard. Off without the boot argument.
+-static unsigned logMode (void)
+-{
+-  static int cached = -1;
+-  if (cached < 0) {
+-    uint32_t value = 0;
+-    if (!PE_parse_boot_argn ("log", &value, sizeof (value)) || value > 1) value = 0;
+-    cached = static_cast<int> (value);
+-  }
+-  return static_cast<unsigned> (cached);
+-}
++static unsigned logMode (void) { return 0; }
+ 
+ // Returns 1 with the window's first absolute LBA and size in 4096-byte blocks, 0 on refusal (reason in *why, may be null).
+ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const char **why)
+ {
+   const char *reason = "";
+   int ok = 0;
+-  if (!logMode ()) reason = "off";
++  if (!ShengDiag::writesEnabled() || !logMode ()) reason = "off";
++  else if (native_ufs_store_gpt_check() != 0) reason = "GPT check failed";
+   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+   else if (gLogRegionBlocks) reason = "already open";
+   else {
+     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+-    if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+-    else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
++    if (reserveBlocks() != ShengDiag::reserve || !ShengDiag::logFits(partition,reserveBlocks(),imageBlocks)) reason = "invalid log reserve";
+     else {
+       uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;
+       // One write window covers the export region and the log: [first - kExportBlocks, first + kLogReserveBlocks).
+@@ -2358,6 +2358,7 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const
+ 
+ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *src)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (!gLogRegionBlocks || !src || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+@@ -2374,6 +2375,7 @@ extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks ?
+ 
+ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const void *src)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (!gLogRegionBlocks || !src || !blocks || rel >= kExportBlocks || blocks > kExportBlocks - rel) return 0;
+   const uint64_t base = gLogRegionFirst - kExportBlocks;
+   while (blocks) {
+@@ -2392,6 +2394,7 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
+ // UIC command at a time. Returns 1 with *value, 0 on refusal, timeout or a nonzero result code (*value then holds 0xffff0000 | code).
+ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   if (!gHost.ready || !value || gHostPanic) return 0;
+   IOLockLock (gHost.lock);
+   int ok = 0;
+@@ -2421,12 +2424,14 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
+ 
+ extern "C" int native_ufs_log_sync (void)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   return gLogRegionBlocks && hostSyncCache () == kIOReturnSuccess;
+ }
+ 
+ // From a panic, before the log writes that keep its message: later host commands no longer wait on the host lock. 1 = the log is open.
+ extern "C" int native_ufs_log_panic (void)
+ {
++  if (!ShengDiag::writesEnabled()) return 0;
+   gHostPanic = true;
+   return gLogRegionBlocks != 0;
+ }
+@@ -2434,16 +2439,11 @@ extern "C" int native_ufs_log_panic (void)
+ // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
+ extern "C" unsigned native_ufs_store_gpt_check (void)
+ {
+-  if (!gStoreGeometry.valid || !gHost.ready) return 1;
++  if (!gStoreGeometry.valid || !gHost.ready ||
++      gStoreGeometry.first != ShengDiag::first || gStoreGeometry.last != ShengDiag::last ||
++      gStoreGeometry.imageBytes != ShengDiag::rootBlocks * 4096ULL) return 1;
+   static uint8_t block[4096];
+-  if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
+-  uint32_t headerBytes = le32 (block + 12);
+-  if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
+-      le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
+-  uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
+-  static uint8_t entries[4096 * 4];
+-  if (blocks > 4 || hostRead4k (0, gStoreGeometry.entriesLba, blocks, entries) != kIOReturnSuccess) return 4;
+-  return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
++  return shengPinnedGpt(block) ? 0 : 2;
+ }
+ 
+ // Root window requests, for the log (native_ufs_stats_text): their count, bytes and time from entry to the completion call (the wait
+@@ -3397,7 +3397,8 @@ bool NativeUfs::start (IOService *provider)
+   unsigned probe = 0, rootMode = 0;
+   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
+   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
+-  native_ufs_probe_requested = probe != 0;
++  if (probe != 0 || rootMode != 1) return false;
++  native_ufs_probe_requested = 0;
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
+   if ((!probe && !rootMode) || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
+@@ -3405,7 +3406,8 @@ bool NativeUfs::start (IOService *provider)
+   }
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
+-  gRootDiagnosticEnabled = diagnostic == 1;
++  if (diagnostic) return false;
++  gRootDiagnosticEnabled = false;
+   if (probe == 2) {
+     inspect ();
+   }
+@@ -3532,11 +3534,18 @@ bool NativeUfs::startRoot (IOService *provider)
+   native_ufs_root_step = 3;
+   if (layout->manifestStatus != 0) {
+     rootDiagnosticFailure ("root manifest rejected");
+-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
++    IOLog ("NativeUfs: no valid root manifest in unixnu (status %u, magic %08x %08x)\n",
+            layout->manifestStatus, layout->magic0, layout->magic1);
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+   }
++  if (!ShengDiag::writesEnabled()) {
++    // Do not publish block devices or geometry to Data, panic or log consumers.
++    IOFree(layout,sizeof(RootLayout));
++    native_ufs_root_step = 30;
++    IOLog("SHENG-DIAG: unixnu #30 GPT and root manifest verified, no media published\n");
++    return true;
++  }
+   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
+                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+   gRootObjects = layout->objects;
+diff --git a/RootCommands.h b/RootCommands.h
+index a415899..030f2d1 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -2,6 +2,7 @@
+ // Shared production command path. Included inside the root transport namespace.
+ // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
+ // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
++#include "ShengDiag.h"
+ struct UfsSlot {
+   unsigned index;
+   uint32_t entry, bit;     // request list entry and its doorbell bit
+@@ -106,6 +107,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
+                            bool quarantine = true)
+ {
+   *ocs = 15;
++  if (direction == 1) return kIOReturnBadArgument;
+   if (prds > kMaxPrds || (prds && !buffer)) return kIOReturnBadArgument;
+   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
+       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
+@@ -306,9 +308,10 @@ static IOReturn hostNop (void)
+ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
+                                uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline, uint32_t *scsiStatus,
+                                const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
+-                               bool quarantine = true)
++                               bool quarantine = true, bool manifestRead = false)
+ {
+   *scsiStatus = 0xffff;
++  if (!ShengDiag::command(lun,cdb,cdbLength,direction,dataBytes,manifestRead)) return kIOReturnBadArgument;
+   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
+       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+   if (!hostClearUcd (slot, quarantine)) return kIOReturnNotReady;
+@@ -358,10 +361,10 @@ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBy
+ 
+ static IOReturn hostScsiDir (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
+                              uint32_t dataBytes, uint32_t timeoutUs, uint32_t *scsiStatus,
+-                             const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
++                             const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr, bool manifestRead = false)
+ {
+   uint64_t deadline = 0;
+-  IOReturn status = hostScsiIssue (slot, lun, cdb, cdbLength, direction, dataBytes, timeoutUs, &deadline, scsiStatus, prd, prds, buffer);
++  IOReturn status = hostScsiIssue (slot, lun, cdb, cdbLength, direction, dataBytes, timeoutUs, &deadline, scsiStatus, prd, prds, buffer, true, manifestRead);
+   return status != kIOReturnSuccess ? status
+                                     : hostScsiAwait (slot, lun, dataBytes, deadline, scsiStatus, prds ? buffer : nullptr, direction);
+ }
+@@ -533,8 +536,9 @@ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32
+ 
+ // Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: iterative (no kernel-stack PRD array or recursion)
+ // so deep APFS/VFS call chains stay well inside the 16 KiB kernel stack.
+-static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst, bool validatedManifestRequest = false)
+ {
++  if (!ShengDiag::read(lun,lba,blocks,validatedManifestRequest)) return kIOReturnBadArgument;
+   if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+   }
+@@ -558,7 +562,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+     uint32_t scsi = 0;
+     IOReturn status;
+     for (unsigned attempt = 0;; ++attempt) {
+-      status = hostScsiDir (slot, lun, cdb, 10, 2, chunk * 4096U, 10000000, &scsi, nullptr, prds, prds ? curDst : nullptr);
++      status = hostScsiDir (slot, lun, cdb, 10, 2, chunk * 4096U, 10000000, &scsi, nullptr, prds, prds ? curDst : nullptr, validatedManifestRequest);
+       if (!hostRetryable (status, scsi, attempt)) break;
+     }
+     if (status == kIOReturnSuccess && !prds) {
+@@ -597,6 +601,7 @@ struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
+ static constexpr unsigned kReadPipe = 4;
+ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
+ {
++  if (!ShengDiag::writesEnabled()) return kIOReturnBadArgument; // no bulk I/O in the diagnostic
+   if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
+   for (unsigned i = 0; i < count; ++i) {
+     if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) return kIOReturnBadArgument;
+@@ -647,13 +652,15 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
+ 
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
++// each opened once by its integration after it has proved that the window lies inside the unixnu partition and clear of the
+ // root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+ static bool gStoreOpen = false, gLogOpen = false;
+ static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
+ 
+ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ {
++  if (first != ShengDiag::exportFirst || blocks != ShengDiag::exportBlocks + ShengDiag::logBlocks) return false;
++  if (!ShengDiag::writesEnabled()) return false;
+   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+   gLogFirst = first;
+@@ -664,12 +671,18 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ 
+ static bool hostInWindow (uint64_t lba, uint32_t blocks)
+ {
++  if (!(ShengDiag::bounded(ShengDiag::Region::Data,0,lba,blocks) ||
++        ShengDiag::bounded(ShengDiag::Region::Log,0,lba,blocks) ||
++        ShengDiag::bounded(ShengDiag::Region::Export,0,lba,blocks))) return false;
++  if (!ShengDiag::writesEnabled()) return false;
+   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
+   return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+ }
+ 
+ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ {
++  if (first != ShengDiag::dataFirst || blocks != ShengDiag::dataBlocks) return false;
++  if (!ShengDiag::writesEnabled()) return false;
+   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+   gStoreFirst = first;
+@@ -681,6 +694,7 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
++  if (!ShengDiag::writesEnabled()) return kIOReturnBadArgument;
+   if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+@@ -1073,6 +1087,7 @@ static IOReturn hostQueryReadDescSafe (uint8_t idn, uint8_t index, uint8_t *dst,
+ // Runtime-only SET_FLAG (opcode 0x06, query function 0x81). Restricted to WriteBooster runtime flags 0x0e/0x0f/0x10.
+ static IOReturn hostQuerySetWbFlagSafe (uint8_t idn)
+ {
++  if (!ShengDiag::writesEnabled()) return kIOReturnBadArgument;
+   if (idn != 0x0eU && idn != 0x0fU && idn != 0x10U) return kIOReturnBadArgument;
+   const UfsSlot slot = ufsSlot (0);
+   if (!hostClearUcd (slot, false)) return kIOReturnNotReady;
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..9639446 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -4,7 +4,7 @@
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
+ struct RootWindow {
+   char name[32];
+-  uint64_t offset;   // bytes from the start of the userdata partition
++  uint64_t offset;   // bytes from the start of the unixnu partition
+   uint64_t size;     // bytes
+   uint8_t sha256[32];
+ };
+@@ -56,8 +56,43 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
++// Digests of the four 4 KiB sectors read back after renaming GPT entry 30.
++// Fixed addresses only. Untrusted GPT offsets never determine what we read.
++static bool shengDigest(const uint8_t *block, const uint8_t *expected)
++{
++  SHA256_CTX ctx;
++  uint8_t digest[32];
++  SHA256_Init(&ctx);
++  SHA256_Update(&ctx,block,4096);
++  SHA256_Final(digest,&ctx);
++  return !memcmp(digest,expected,32);
++}
++
++static bool shengPinnedGpt(uint8_t *scratch)
++{
++  static const uint8_t primary[] = {0xc3,0x5e,0x6a,0x0c,0x2f,0x37,0x90,0x8f,0x9c,0x94,0x3e,0xde,0x95,0x66,0x72,0x67,0x9b,0x53,0x3f,0x6d,0xde,0x30,0xec,0x96,0x41,0xa3,0x21,0x86,0xa5,0x7b,0xa2,0x35};
++  static const uint8_t backup[] = {0xcd,0x28,0x6b,0xf5,0xe7,0x6b,0x6d,0xf3,0x68,0x8f,0xb8,0x37,0x1b,0x30,0x35,0x42,0x0c,0x10,0xf6,0x8d,0xe9,0xcf,0x50,0xd5,0x89,0x25,0x49,0x06,0x2e,0x0e,0xf4,0x06};
++  static const uint8_t table[] = {0xb6,0xe2,0x14,0xbe,0xc9,0x31,0x41,0xc9,0x88,0x14,0x3c,0x3c,0x88,0xf2,0xe0,0xbe,0xc5,0x2d,0x53,0x37,0xcd,0x83,0x64,0x7b,0x90,0x2d,0x46,0x35,0x2c,0xe2,0xde,0xce};
++  const uint64_t lbas[] = {1, 2, ShengDiag::backupTable, ShengDiag::diskLast};
++  const uint8_t *expected[] = {primary, table, table, backup};
++  for (unsigned i=0; i<4; ++i) {
++    if (hostRead4k(0,lbas[i],1,scratch) != kIOReturnSuccess ||
++        !shengDigest(scratch,expected[i])) return false;
++  }
++  return true;
++}
++
++static bool shengEntry(const uint8_t *entry, uint32_t index)
++{
++  // GPT on-disk byte order. Unique ebe97b1f-49df-435d-983d-770033abc0c7.
++  static const uint8_t id[] = {0x1f,0x7b,0xe9,0xeb,0xdf,0x49,0x5d,0x43,0x98,0x3d,0x77,0x00,0x33,0xab,0xc0,0xc7};
++  // Linux filesystem 0fc63daf-8483-4772-8e79-3d69d8477de4.
++  static const uint8_t type[] = {0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4};
++  return index == 29 && !memcmp(entry,type,16) && !memcmp(entry+16,id,16) &&
++         le64(entry+32)==ShengDiag::first && le64(entry+40)==ShengDiag::last;
++}
++
++// Select exactly one unixnu on LUN 0. No fallback.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+   gRootDiagnostic.stage = "GPT header";
+@@ -85,7 +120,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   layout->gptEntriesCrc = entriesCrc;
+   layout->gptEntriesLba = entriesLba;
+   layout->gptEntryCount = count;
+-  if (entriesLba < 2 || entriesLba > 64 || !count || count > 128) {
++  if (entriesLba != 2 || count != 32 || backup != ShengDiag::diskLast || first != 6 || last != ShengDiag::last) {
+     *why = "GPT geometry";
+     return false;
+   }
+@@ -105,7 +140,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  static const char wanted[] = "unixnu";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -130,8 +165,9 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       }
+     }
+     if (match) {
++      if (!shengEntry(entry,index)) { *why = "unixnu identity"; return false; }
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate unixnu partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,17 +176,20 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no unixnu partition";
+     return false;
+   }
++  if (!shengPinnedGpt(gScratch)) { *why = "unixnu GPT mismatch"; return false; }
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+-  if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++  if (hostRead4k (0, layout->userdataFirst, 1, gScratch, true) != kIOReturnSuccess) {
++    *why = "unixnu first block read";
+     return false;
+   }
++  static const uint8_t pinnedRoot[] = {0xc8,0x07,0xf8,0xa9,0xc7,0x90,0xc1,0x3b,0xfd,0x60,0xd8,0xdb,0xaf,0x70,0x00,0x22,0x2c,0x74,0xaa,0x9d,0xed,0xc9,0x4d,0x77,0x2c,0x89,0x90,0xe9,0xf0,0x77,0x3e,0xa7};
++  if (!shengDigest(gScratch,pinnedRoot)) { *why = "unexpected unixnu manifest"; return false; }
+   layout->magic0 = le32 (gScratch);
+   layout->magic1 = le32 (gScratch + 4);
+   layout->ext4Magic = uint32_t (gScratch[1080]) | (uint32_t (gScratch[1081]) << 8);
+@@ -223,6 +262,8 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       }
+     }
+   }
++  if (layout->manifestStatus || layout->imageBytes != ShengDiag::rootBlocks * 4096ULL ||
++      !shengPinnedGpt(gScratch)) { *why = "unixnu final validation"; return false; }
+   gRootDiagnostic.magic0 = layout->magic0;
+   gRootDiagnostic.magic1 = layout->magic1;
+   gRootDiagnostic.manifest = layout->manifestStatus;
+diff --git a/ShengDiag.h b/ShengDiag.h
+new file mode 100644
+index 0000000..def830d
+--- /dev/null
++++ b/ShengDiag.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Dedicated diagnostic image. No boot argument grants write access.
++namespace ShengDiag {
++constexpr uint64_t first = 34344592, last = 128584698, diskLast = 128584703;
++constexpr uint64_t backupTable = 128584699;
++constexpr uint64_t rootBlocks = 4264192, reserve = 262144;
++constexpr uint64_t dataBlocks = 83886080 + 2560 + 1;
++constexpr uint64_t logBlocks = 8192, exportBlocks = 65536;
++constexpr uint64_t dataFirst = last + 1 - reserve - dataBlocks;
++constexpr uint64_t logFirst = last + 1 - logBlocks;
++constexpr uint64_t exportFirst = logFirst - exportBlocks;
++static_assert(first + rootBlocks + 1024 <= dataFirst, "root guard");
++static_assert(dataFirst + dataBlocks <= exportFirst, "Data guard");
++enum class Region { Root, Data, Export, Log };
++
++inline bool inside(uint64_t lba, uint64_t count, uint64_t base, uint64_t length) {
++  return count && lba >= base && lba - base < length && count <= length - (lba - base);
++}
++inline bool bounded(Region r, unsigned lun, uint64_t lba, uint64_t count) {
++  if (lun || !inside(lba, count, first, last - first + 1)) return false;
++  switch (r) {
++    case Region::Root: return inside(lba, count, first, rootBlocks);
++    case Region::Data: return inside(lba, count, dataFirst, dataBlocks);
++    case Region::Export: return inside(lba, count, exportFirst, exportBlocks);
++    case Region::Log: return inside(lba, count, logFirst, logBlocks);
++  }
++  return false;
++}
++inline bool capacity(unsigned lun, uint64_t end, unsigned blockSize) {
++  return lun == 0 && end == diskLast && blockSize == 4096;
++}
++inline bool gpt(unsigned lun, uint64_t lba, uint64_t n) {
++  return !lun && n == 1 && (lba == 1 || lba == 2 || lba == backupTable || lba == diskLast);
++}
++inline bool read(unsigned lun, uint64_t lba, uint64_t n, bool validatedManifestRequest) {
++  if (!validatedManifestRequest) return gpt(lun,lba,n);
++  return bounded(Region::Root,lun,lba,n) && lba == first && n == 1;
++}
++inline bool logFits(uint64_t partition, uint64_t reserved, uint64_t image) {
++  if (reserved >= partition || reserved < logBlocks + exportBlocks) return false;
++  const uint64_t rest = partition - reserved;
++  return image <= rest && rest - image >= 1024;
++}
++inline bool writesEnabled() { return false; }
++inline bool command(unsigned lun, const uint8_t *cdb, unsigned len, unsigned dir, uint32_t bytes, bool manifestRead) {
++  if (!cdb || !len || dir == 1) return false;
++  if (lun == 0xd0) return len == 6 && cdb[0] == 0x1b && cdb[4] == 0x10 && !dir && !bytes;
++  if (lun != 0) return false;
++  if (len == 6 && !cdb[0]) return !dir && !bytes;
++  if (len != 10 || dir != 2) return false;
++  if (cdb[0] == 0x25) return bytes == 8;
++  if (cdb[0] != 0x28 || bytes != 4096 || cdb[7] || cdb[8] != 1) return false;
++  const uint64_t at = (uint64_t(cdb[2])<<24) | (uint64_t(cdb[3])<<16) |
++                      (uint64_t(cdb[4])<<8) | cdb[5];
++  return read(lun,at,1,manifestRead);
++}
++} // namespace ShengDiag
